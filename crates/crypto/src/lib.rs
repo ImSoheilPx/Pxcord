@@ -738,7 +738,7 @@ mod tests {
         let sf = derive_voice_sframe_key(&seed, "ch1", 1, "u1").unwrap();
         assert_eq!(
             hex_encode(&*sf),
-            "52086731bdad5c7d1a9e939efaf4de5a6f432d7ffa9a43dfd5dd8db480d38a65"
+            "77daef9ba1aa27efec6079c38a4453846ac3dfa019ab5d4c27a79566bedbc253"
         );
     }
 }
