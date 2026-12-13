@@ -1,0 +1,63 @@
+services:
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --config /etc/livekit.yaml
+    network_mode: host   # WebRTC needs the UDP/TCP port range reachable; host networking is simplest
+    labels:
+      # Recreate LiveKit when the installer's bind-mounted webhook config changes port.
+      org.pxcord.webhook-port: "${PXCORD_PORT:-8080}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    restart: unless-stopped
+
+  pxcord:
+    image: ${PXCORD_IMAGE:-ghcr.io/imsoheilpx/pxcord:main}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    network_mode: host
+    environment:
+      PXCORD_BIND: "0.0.0.0:${PXCORD_PORT:-8080}"
+      DATABASE_URL: sqlite:///data/pxcord.db?mode=rwc
+      PXCORD_UPLOAD_DIR: /data/uploads
+      PXCORD_JWT_SECRET: ${PXCORD_JWT_SECRET:?set a long random secret}
+      # URL browsers/clients use to reach LiveKit (use wss:// behind TLS)
+      LIVEKIT_URL: ${LIVEKIT_URL:-ws://localhost:7880}
+      LIVEKIT_HTTP_URL: ${LIVEKIT_HTTP_URL:-http://127.0.0.1:7880}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-devkey}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-devsecretdevsecretdevsecretdevsecret}
+      PXCORD_PUBLIC_URL: ${PXCORD_PUBLIC_URL:-}
+      PXCORD_VAPID_SUBJECT: ${PXCORD_VAPID_SUBJECT:-}
+      PXCORD_DOMAIN: ${PXCORD_DOMAIN:-}
+      PXCORD_NODE_NAME: ${PXCORD_NODE_NAME:-}
+      PXCORD_NODE_REGION: ${PXCORD_NODE_REGION:-}
+      PXCORD_NODE_COUNTRY: ${PXCORD_NODE_COUNTRY:-}
+      PXCORD_SEED_DEFAULT_GUILD: ${PXCORD_SEED_DEFAULT_GUILD:-true}
+      PXCORD_ADMIN_USER: ${PXCORD_ADMIN_USER:-}
+      PXCORD_ADMIN_PASS: ${PXCORD_ADMIN_PASS:-}
+      PXCORD_INSTANCE_OWNER: ${PXCORD_INSTANCE_OWNER:-}
+      PXCORD_PRIMARY_GUILD: ${PXCORD_PRIMARY_GUILD:-}
+    volumes:
+      - pxcord-data:/data
+    depends_on: [livekit]
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    network_mode: host
+    environment:
+      PXCORD_DOMAIN: ${PXCORD_DOMAIN:-chat.example.com}
+      PXCORD_PORT: "${PXCORD_PORT:-8080}"
+      LIVEKIT_DOMAIN: ${LIVEKIT_DOMAIN:-lk.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [pxcord, livekit]
+    restart: unless-stopped
+
+volumes:
+  pxcord-data:
+  caddy-data:
+  caddy-config:

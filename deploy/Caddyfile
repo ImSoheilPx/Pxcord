@@ -1,0 +1,21 @@
+# Production TLS reverse proxy for Pxcord + LiveKit (automatic HTTPS via Let's Encrypt).
+# Set PXCORD_DOMAIN and LIVEKIT_DOMAIN in deploy/.env, then run:
+#   docker compose --profile tls up -d --build
+#
+# Multi-Node & Offline/Intranet Tip:
+#   Each regional node (e.g. Iran + Germany) runs its own independent Caddy + Pxcord + LiveKit
+#   stack with zero shared state. Clients can also configure fallback URLs per node in the
+#   Node Manager (e.g. domain + direct HTTPS/IP mirror) for instant failover.
+
+{$PXCORD_DOMAIN} {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+    }
+    reverse_proxy 127.0.0.1:{$PXCORD_PORT:8080}
+}
+
+{$LIVEKIT_DOMAIN} {
+    reverse_proxy 127.0.0.1:7880
+}

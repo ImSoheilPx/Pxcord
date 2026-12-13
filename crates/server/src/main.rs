@@ -1,0 +1,3806 @@
+mod api;
+mod auth;
+mod bots;
+mod calls;
+mod community;
+mod config;
+mod dm;
+mod e2ee;
+mod error;
+mod games;
+mod governance;
+mod groups;
+mod guild_extras;
+mod hub;
+mod key_auth;
+mod livekit;
+mod node_info;
+mod notifications;
+mod parser;
+mod recovery;
+mod remote;
+mod rich;
+mod roles;
+mod seed;
+mod server_pro;
+mod unfurl;
+mod unreads;
+mod uploads;
+mod voice_ingress;
+mod webhooks;
+
+use std::{
+    net::SocketAddr,
+    str::FromStr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    http::Request,
+    routing::{delete, get, patch, post, put},
+};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: SqlitePool,
+    pub config: config::Config,
+    pub hub: hub::Hub,
+    pub auth_limiter: auth::AuthRateLimiter,
+    pub action_limiter: governance::ActionRateLimiter,
+    pub unfurl_cache: unfurl::UnfurlCache,
+    pub challenges: key_auth::ChallengeStore,
+    pub acker: unreads::AckerBuffer,
+    pub idempotency: unreads::IdempotencyStore,
+    pub push: notifications::Push,
+}
+
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn router(state: AppState) -> Router {
+    let web = ServeDir::new(state.config.web_dir.clone());
+    // Log method + path only so query strings (e.g. legacy /ws?token=...) never hit logs.
+    let trace = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
+        tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
+    });
+    Router::new()
+        .route("/api/node/info", get(node_info::get_node_info).patch(node_info::update_node_info))
+        .route("/api/auth/register", post(api::register))
+        .route("/api/auth/login", post(api::login))
+        .route("/api/auth/reset-password", post(recovery::reset))
+        .route("/api/me/recovery-code", post(recovery::generate))
+        .route("/api/auth/refresh", post(api::refresh))
+        .route("/api/auth/key/challenge", post(key_auth::issue_challenge))
+        .route("/api/auth/key/verify", post(key_auth::verify_key_auth))
+        .route("/api/auth/key/link", post(key_auth::link_identity))
+        .route("/api/me/vault", get(key_auth::get_key_vault).put(key_auth::put_key_vault))
+        .route("/api/e2ee/devices", get(e2ee::list_my_devices).post(e2ee::register_device))
+        .route("/api/e2ee/devices/{did}", delete(e2ee::revoke_device))
+        .route("/api/e2ee/users/{uid}/devices", get(e2ee::get_user_devices))
+        .route("/api/e2ee/key-packages", post(e2ee::upload_key_packages))
+        .route("/api/e2ee/key-packages/claim", post(e2ee::claim_key_package))
+        .route("/api/e2ee/groups/{gid}/commit", post(e2ee::commit_epoch))
+        .route("/api/e2ee/groups/{gid}/state", get(e2ee::get_group_state))
+        .route("/api/guilds/{id}/e2ee/devices", get(e2ee::guild_e2ee_devices))
+        .route("/api/guilds/{id}/e2ee/admission", post(e2ee::request_admission))
+        .route("/api/guilds/{id}/e2ee/admissions/{did}", post(e2ee::decide_admission))
+        .route("/api/me", get(api::me).patch(rich::update_profile))
+        .route(
+            "/api/me/avatar",
+            post(rich::upload_avatar)
+                .delete(rich::delete_avatar)
+                .layer(DefaultBodyLimit::max(rich::MAX_AVATAR_BYTES + 1024 * 1024)),
+        )
+        .route(
+            "/api/me/banner",
+            post(server_pro::upload_user_banner)
+                .delete(server_pro::delete_user_banner)
+                .layer(DefaultBodyLimit::max(server_pro::MAX_BANNER_BYTES + 512 * 1024)),
+        )
+        .route("/api/me/password", post(api::change_password))
+        .route("/api/me/notifications", get(notifications::preferences))
+        .route("/api/me/notifications/{scope}/{target}", put(notifications::set_preference))
+        .route("/api/me/push/key", get(notifications::public_key))
+        .route("/api/me/push", put(notifications::subscribe).delete(notifications::unsubscribe))
+        .route("/api/instance/policy", get(governance::get_instance_policy).put(governance::update_instance_policy))
+        .route("/api/users/{id}/avatar", get(rich::get_avatar))
+        .route("/api/users/{id}/banner", get(server_pro::get_user_banner))
+        .route("/api/guilds", get(api::list_guilds).post(api::create_guild))
+        .route("/api/guilds/join", post(api::join_guild))
+        .route("/api/guilds/{id}", patch(api::update_guild).delete(api::delete_guild))
+        .route("/api/guilds/{id}/transfer", post(governance::transfer_ownership))
+        .route("/api/guilds/{id}/me/avatar", post(rich::upload_guild_avatar)
+            .delete(rich::delete_guild_avatar).layer(DefaultBodyLimit::max(rich::MAX_AVATAR_BYTES + 1024 * 1024)))
+        .route("/api/guild-avatars/{id}", get(rich::get_guild_avatar))
+        .route(
+            "/api/guilds/{id}/icon",
+            get(server_pro::get_guild_icon)
+                .post(server_pro::upload_guild_icon)
+                .delete(server_pro::delete_guild_icon)
+                .layer(DefaultBodyLimit::max(server_pro::MAX_ICON_BYTES + 512 * 1024)),
+        )
+        .route(
+            "/api/guilds/{id}/banner",
+            get(server_pro::get_guild_banner)
+                .post(server_pro::upload_guild_banner)
+                .delete(server_pro::delete_guild_banner)
+                .layer(DefaultBodyLimit::max(server_pro::MAX_BANNER_BYTES + 512 * 1024)),
+        )
+        .route("/api/guilds/{id}/automod", get(server_pro::get_automod).put(server_pro::update_automod))
+        .route(
+            "/api/guilds/{id}/stickers",
+            get(server_pro::list_stickers)
+                .post(server_pro::upload_sticker)
+                .layer(DefaultBodyLimit::max(server_pro::MAX_STICKER_BYTES + 512 * 1024)),
+        )
+        .route("/api/guilds/{id}/stickers/{sid}", delete(server_pro::delete_sticker))
+        .route("/api/stickers/{sid}", get(server_pro::get_sticker))
+        .route("/api/guilds/{id}/templates", get(server_pro::list_templates).post(server_pro::create_template))
+        .route("/api/guilds/{id}/templates/{code}", delete(server_pro::delete_template))
+        .route("/api/templates/{code}", get(server_pro::get_template))
+        .route("/api/templates/{code}/apply", post(server_pro::apply_template))
+        .route("/api/guilds/{id}/leave", post(api::leave_guild))
+        .route("/api/guilds/{id}/invite", post(api::regenerate_invite))
+        .route("/api/guilds/{id}/invites", get(guild_extras::list_invites).post(guild_extras::create_invite))
+        .route("/api/guilds/{id}/invites/{code}", delete(guild_extras::delete_invite))
+        .route("/api/guilds/{id}/categories", get(guild_extras::list_categories).post(guild_extras::create_category))
+        .route("/api/guilds/{id}/categories/reorder", put(guild_extras::reorder_categories))
+        .route("/api/guilds/{id}/categories/{cat}", patch(guild_extras::update_category).delete(guild_extras::delete_category))
+        .route("/api/guilds/{id}/channels", get(api::list_channels).post(api::create_channel))
+        .route("/api/guilds/{id}/channels/reorder", put(api::reorder_channels))
+        .route("/api/guilds/{id}/channels/{cid}", patch(api::update_channel).delete(api::delete_channel))
+        .route("/api/guilds/{id}/channels/{cid}/overrides", get(guild_extras::list_overrides))
+        .route(
+            "/api/guilds/{id}/channels/{cid}/overrides/{rid}",
+            put(guild_extras::set_override).delete(guild_extras::delete_override),
+        )
+        .route("/api/guilds/{id}/members", get(api::list_members))
+        .route("/api/guilds/{id}/online", get(api::online_summary))
+        .route("/api/guilds/{id}/members/{uid}", delete(api::kick_member))
+        .route("/api/guilds/{id}/members/{uid}/nickname", put(api::set_nickname))
+        .route("/api/guilds/{id}/members/{uid}/role", put(api::set_member_role))
+        .route("/api/guilds/{id}/members/{uid}/roles", put(roles::assign_member_roles))
+        .route("/api/guilds/{id}/members/{uid}/timeout", put(guild_extras::timeout_member))
+        .route("/api/guilds/{id}/bans", get(guild_extras::list_bans))
+        .route("/api/guilds/{id}/bans/{uid}", delete(guild_extras::unban_member))
+        .route("/api/guilds/{id}/audit-logs", get(guild_extras::list_audit_logs))
+        .route("/api/guilds/{id}/roles", get(roles::list_roles).post(roles::create_role))
+        .route("/api/guilds/{id}/roles/reorder", put(roles::reorder_roles))
+        .route("/api/guilds/{id}/roles/{rid}", patch(roles::update_role).delete(roles::delete_role))
+        .route(
+            "/api/guilds/{id}/emojis",
+            get(community::list_emojis)
+                .post(community::upload_emoji)
+                .layer(DefaultBodyLimit::max(community::MAX_EMOJI_BYTES + 256 * 1024)),
+        )
+        .route("/api/guilds/{id}/emojis/{eid}", delete(community::delete_emoji))
+        .route("/api/emojis/{eid}", get(community::get_emoji))
+        .route(
+            "/api/guilds/{id}/soundboard",
+            get(community::list_sounds)
+                .post(community::upload_sound)
+                .layer(DefaultBodyLimit::max(community::MAX_SOUND_BYTES + 512 * 1024)),
+        )
+        .route("/api/guilds/{id}/soundboard/play", post(community::play_sound))
+        .route("/api/guilds/{id}/soundboard/{sid}", delete(community::delete_sound))
+        .route("/api/sounds/{sid}", get(community::get_sound))
+        .route("/api/guilds/{id}/voice", get(api::voice_snapshot))
+        .route("/api/guilds/{id}/voice/afk", post(community::move_self_afk))
+        .route("/api/guilds/{id}/voice/whisper/start", post(community::whisper_start))
+        .route("/api/guilds/{id}/voice/whisper/stop", post(community::whisper_stop))
+        .route("/api/guilds/{id}/voice/{uid}", post(roles::moderate_voice))
+        .route("/api/channels/{id}/messages", get(api::list_messages).post(api::post_message))
+        .route("/api/channels/{id}/messages/{mid}", patch(api::edit_message).delete(api::delete_message))
+        .route("/api/channels/{id}/messages/{mid}/reactions", put(rich::toggle_channel_reaction))
+        .route("/api/channels/{id}/messages/{mid}/thread", post(community::open_or_create_thread))
+        .route("/api/channels/{id}/pins", get(community::list_pins))
+        .route("/api/channels/{id}/pins/{mid}", put(community::pin_message).delete(community::unpin_message))
+        .route("/api/channels/{id}/threads", get(community::list_threads))
+        .route("/api/channels/{id}/webhooks", get(webhooks::list_channel_webhooks).post(webhooks::create_channel_webhook))
+        .route("/api/webhooks/{id}", patch(webhooks::update_webhook).delete(webhooks::delete_webhook))
+        .route("/api/webhooks/{id}/{token}", post(webhooks::execute_webhook))
+        .route("/api/bots", get(bots::list_my_bots).post(bots::create_bot))
+        .route("/api/bots/{id}", delete(bots::delete_bot))
+        .route("/api/bots/{id}/regenerate-token", post(bots::regenerate_bot_token))
+        .route("/api/bots/{id}/invite", post(bots::invite_bot_to_guild))
+        .route("/api/threads/{tid}/messages", get(community::list_thread_messages).post(community::post_thread_message))
+        .route("/api/channels/{id}/voice-token", post(api::voice_token))
+        .route("/api/poke/{uid}", post(community::poke_user))
+        .route("/api/friends", get(api::list_friends).post(api::friend_request))
+        .route("/api/friends/{id}", delete(api::friend_remove))
+        .route("/api/friends/{id}/accept", post(api::friend_accept))
+        .route("/api/friends/{id}/close", put(api::friend_close))
+        .route("/api/blocks/{id}", post(dm::block_user).delete(dm::unblock_user))
+        .route("/api/dms", get(dm::list_conversations))
+        .route("/api/dms/{id}/messages", get(dm::list_dm_messages).post(dm::post_dm_message))
+        .route("/api/dms/{id}/messages/{mid}", patch(dm::edit_dm_message).delete(dm::delete_dm_message))
+        .route("/api/saved-messages", get(dm::list_saved_messages).post(dm::post_saved_message))
+        .route("/api/groups", get(groups::list_groups).post(groups::create_group))
+        .route("/api/groups/{id}", get(groups::get_group).patch(groups::update_group))
+        .route("/api/groups/{id}/members", post(groups::add_group_member))
+        .route("/api/groups/{id}/members/{uid}", delete(groups::remove_group_member))
+        .route("/api/groups/{id}/messages", get(groups::list_group_messages).post(groups::post_group_message))
+        .route("/api/groups/{id}/messages/{mid}", patch(groups::edit_group_message).delete(groups::delete_group_message))
+        .route("/api/groups/{id}/messages/{mid}/reactions", put(groups::toggle_group_reaction))
+        .route("/api/groups/{id}/ack", post(groups::ack_group))
+        .route("/api/groups/{id}/call-token", post(groups::group_call_token))
+        .route("/api/unreads", get(unreads::get_unreads))
+        .route("/api/channels/{id}/ack", post(unreads::ack_channel))
+        .route("/api/dms/{id}/ack", post(unreads::ack_dm))
+        .route("/api/guilds/{id}/ack", post(unreads::ack_guild))
+        .route("/api/dms/{id}/messages/{mid}/reactions", put(rich::toggle_dm_reaction))
+        .route(
+            "/api/uploads",
+            post(uploads::upload).layer(DefaultBodyLimit::max(uploads::MAX_UPLOAD_BYTES + 2 * 1024 * 1024)),
+        )
+        .route("/api/uploads/{id}", get(uploads::download))
+        .route("/api/uploads/{id}/preview", get(uploads::download_preview))
+        .route("/api/link-preview", get(unfurl::preview))
+        .route("/api/link-preview/image", get(unfurl::preview_image))
+        .route("/api/games", get(games::list_games))
+        .route("/api/games/{id}/icon", get(games::game_icon))
+        .route("/api/calls", post(calls::start_call))
+        .route("/api/calls/{id}/incoming", get(calls::incoming_call))
+        .route("/api/calls/{id}/respond", post(calls::respond_call))
+        .route("/api/calls/{id}/token", post(calls::call_token))
+        .route("/api/calls/{id}/end", post(calls::end_call))
+        .route("/api/livekit/webhook", post(voice_ingress::handle_livekit_webhook))
+        .route("/api/remote/request", post(remote::request))
+        .route("/api/remote/{id}/respond", post(remote::respond))
+        .route("/api/remote/{id}/token", post(remote::token))
+        .route("/api/remote/{id}/end", post(remote::end))
+        .route("/ws", get(api::ws))
+        .fallback_service(web)
+        .layer(CorsLayer::permissive())
+        .layer(trace)
+        .with_state(state)
+}
+
+pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
+    let opts = SqliteConnectOptions::from_str(url)?
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    games::seed_games(&pool).await?;
+    roles::backfill_guild_roles(&pool).await?;
+    governance::init_instance_settings(&pool).await?;
+    Ok(pool)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "pxcord_server=info,tower_http=info".into()),
+        )
+        .init();
+    let config = config::Config::from_env();
+    if config.jwt_secret == "dev-secret-change-me" {
+        tracing::warn!("PXCORD_JWT_SECRET is not set; using an insecure development secret");
+    }
+    let db = connect(&config.database_url).await?;
+    node_info::init_node_info(&db, &config).await?;
+    let listener = tokio::net::TcpListener::bind(&config.bind).await?;
+    tracing::info!("pxcord listening on {}", config.bind);
+    let mut state = AppState {
+        db,
+        config,
+        hub: hub::Hub::default(),
+        auth_limiter: auth::AuthRateLimiter::default(),
+        action_limiter: governance::ActionRateLimiter::default(),
+        unfurl_cache: unfurl::UnfurlCache::default(),
+        challenges: key_auth::ChallengeStore::default(),
+        acker: unreads::AckerBuffer::default(),
+        idempotency: unreads::IdempotencyStore::default(),
+        push: notifications::Push::default(),
+    };
+    notifications::Push::initialize(&mut state).await?;
+    seed::bootstrap_default_instance(&state).await;
+    uploads::spawn_orphan_reaper(state.clone());
+    unreads::spawn_acker_flusher(state.clone());
+    axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn test_state() -> AppState {
+        let path = std::env::temp_dir().join(format!("pxcord-test-{}.db", new_id()));
+        let uploads = std::env::temp_dir().join(format!("pxcord-uploads-{}", new_id()));
+        let mut config = config::Config::from_env();
+        config.database_url = format!("sqlite://{}?mode=rwc", path.display());
+        config.key_origins = vec!["https://iran.pxcord.local".into(), "https://ir.example".into()];
+        config.web_dir = "does-not-exist".into();
+        config.upload_dir = uploads.display().to_string();
+        config.livekit_http_url = String::new(); // disabled unless a test mounts a mock LiveKit
+        config.seed_default_guild = false;
+        let db = connect(&config.database_url).await.unwrap();
+        node_info::init_node_info(&db, &config).await.unwrap();
+        AppState {
+            db,
+            config,
+            hub: hub::Hub::default(),
+            auth_limiter: auth::AuthRateLimiter::default(),
+            action_limiter: governance::ActionRateLimiter::default(),
+            unfurl_cache: unfurl::UnfurlCache::default(),
+            challenges: key_auth::ChallengeStore::default(),
+            acker: unreads::AckerBuffer::default(),
+            idempotency: unreads::IdempotencyStore::default(),
+            push: notifications::Push::default(),
+        }
+    }
+
+    async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let res = app.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn register(app: &Router, name: &str) -> (String, String) {
+        let (st, v) = call(app, "POST", "/api/auth/register", None, json!({"username": name, "password": "password123"})).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        (v["token"].as_str().unwrap().into(), v["user"]["id"].as_str().unwrap().into())
+    }
+
+    #[tokio::test]
+    async fn scoped_preferences_and_server_avatars_stay_local_to_the_account_and_guild() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (alice, alice_id) = register(&app, "prefs_alice").await;
+        let (bob, _) = register(&app, "prefs_bob").await;
+        let (_, guild) = call(&app, "POST", "/api/guilds", Some(&alice), json!({"name": "Profiles"})).await;
+        let guild_id = guild["id"].as_str().unwrap();
+        let (_, channel) = call(&app, "POST", &format!("/api/guilds/{guild_id}/channels"), Some(&alice),
+            json!({"name": "test-notifications", "kind": "text"})).await;
+        let channel_id = channel["id"].as_str().unwrap();
+        let scope = format!("/api/me/notifications/channel/{channel_id}");
+        assert_eq!(call(&app, "PUT", &scope, Some(&bob), json!({"mode": "all"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "PUT", &scope, Some(&alice), json!({"mode": "mute"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/me/notifications", Some(&alice), Value::Null).await.1,
+            json!([{"scope":"channel", "target_id":channel_id, "mode":"mute"}]));
+        assert_eq!(call(&app, "GET", "/api/me/notifications", Some(&bob), Value::Null).await.1, json!([]));
+        assert_eq!(call(&app, "PUT", &scope, Some(&alice), json!({"mode": "inherit"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/me/notifications", Some(&alice), Value::Null).await.1, json!([]));
+
+        let avatar_path = format!("/api/guilds/{guild_id}/me/avatar");
+        let png = include_bytes!("../../../apps/ui/public/favicon-32x32.png");
+        let upload = |token: &str| {
+            let mut body = b"--avatar\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\n".to_vec();
+            body.extend_from_slice(png);
+            body.extend_from_slice(b"\r\n--avatar--\r\n");
+            Request::builder().method("POST").uri(&avatar_path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "multipart/form-data; boundary=avatar").body(Body::from(body)).unwrap()
+        };
+        assert_eq!(app.clone().oneshot(upload(&bob)).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let response = app.clone().oneshot(upload(&alice)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let key = result["guild_avatar_key"].as_str().unwrap();
+        let media = format!("/api/guild-avatars/{key}");
+        let response = app.clone().oneshot(Request::builder().uri(&media).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), png);
+        let (_, members) = call(&app, "GET", &format!("/api/guilds/{guild_id}/members"), Some(&alice), Value::Null).await;
+        assert_eq!(members[0]["id"], alice_id);
+        assert_eq!(members[0]["guild_avatar_key"], key);
+        assert!(members[0]["avatar_updated_at"].is_null());
+        assert_eq!(call(&app, "DELETE", &avatar_path, Some(&alice), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &media, None, Value::Null).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn background_call_survives_until_callee_opens_the_notification() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (alice, alice_id) = register(&app, "ring_alice").await;
+        let (bob, bob_id) = register(&app, "ring_bob").await;
+        call(&app, "POST", "/api/friends", Some(&alice), json!({"username":"ring_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{alice_id}/accept"), Some(&bob), Value::Null).await;
+        // The worker is disabled in this test. Store a subscription so the call can ring while Bob is offline.
+        sqlx::query("INSERT INTO push_subscriptions (endpoint, user_id, session_version, subscription, updated_at)
+            SELECT 'endpoint', id, session_version, '{}', ? FROM users WHERE id = ?")
+            .bind(now()).bind(&bob_id).execute(&state.db).await.unwrap();
+        let (status, offer) = call(&app, "POST", "/api/calls", Some(&alice), json!({"peer_id": bob_id})).await;
+        assert_eq!(status, StatusCode::OK, "{offer}");
+        let id = offer["id"].as_str().unwrap();
+        let incoming = format!("/api/calls/{id}/incoming");
+        crate::calls::end_calls_for_user(&state, &bob_id).await.unwrap();
+        assert_eq!(call(&app, "GET", &incoming, Some(&alice), Value::Null).await.1, Value::Null);
+        assert_eq!(call(&app, "GET", &incoming, Some(&bob), Value::Null).await.1["id"], id);
+        sqlx::query("UPDATE dm_calls SET created_at = 0 WHERE id = ?").bind(id).execute(&state.db).await.unwrap();
+        assert_eq!(call(&app, "GET", &incoming, Some(&bob), Value::Null).await.1, Value::Null);
+        assert_eq!(call(&app, "POST", &format!("/api/calls/{id}/respond"), Some(&bob),
+            json!({"accept":true})).await.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn web_push_keys_persist_and_subscriptions_belong_to_the_account() {
+        let mut state = test_state().await;
+        notifications::Push::initialize(&mut state).await.unwrap();
+        let app = router(state.clone());
+        let (alice, alice_id) = register(&app, "push_alice").await;
+        let (bob, _) = register(&app, "push_bob").await;
+        let (_, first_key) = call(&app, "GET", "/api/me/push/key", Some(&alice), Value::Null).await;
+        assert_eq!(pxcord_crypto::b64u_decode(first_key["public_key"].as_str().unwrap()).unwrap().len(), 65);
+        notifications::Push::initialize(&mut state).await.unwrap();
+        let app = router(state.clone());
+        let (_, next_key) = call(&app, "GET", "/api/me/push/key", Some(&alice), Value::Null).await;
+        assert_eq!(first_key, next_key);
+
+        let endpoint = "https://fcm.googleapis.com/fcm/send/testing";
+        let agent = webpush::UserAgent::generate();
+        let subscription = agent.subscription(endpoint);
+        let rejected = agent.subscription("https://127.0.0.1/push");
+        assert_eq!(call(&app, "PUT", "/api/me/push", Some(&alice), json!(rejected)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "PUT", "/api/me/push", Some(&alice), json!(subscription)).await.0, StatusCode::OK);
+        call(&app, "DELETE", "/api/me/push", Some(&bob), json!({"endpoint":endpoint})).await;
+        let owner: String = sqlx::query_scalar("SELECT user_id FROM push_subscriptions WHERE endpoint = ?")
+            .bind(endpoint).fetch_one(&state.db).await.unwrap();
+        assert_eq!(owner, alice_id);
+        call(&app, "DELETE", "/api/me/push", Some(&alice), json!({"endpoint":endpoint})).await;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions").fetch_one(&state.db).await.unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn guild_text_voice_flow() {
+        let state = test_state().await;
+        let app = router(state);
+        let (ta, _) = register(&app, "alice").await;
+        let (tb, _) = register(&app, "bob").await;
+        let (st, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name": "Clan"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let gid = g["id"].as_str().unwrap();
+        // outsider cannot see channels
+        let (st, _) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": g["invite_code"]})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&tb), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+        let voice = chans.as_array().unwrap().iter().find(|c| c["kind"] == "voice").unwrap()["id"].as_str().unwrap().to_string();
+        let (st, _) = call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&tb), json!({"content": "hi"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, hist) = call(&app, "GET", &format!("/api/channels/{text}/messages"), Some(&ta), Value::Null).await;
+        assert_eq!(hist[0]["content"], "hi");
+        assert_eq!(hist[0]["author"], "bob");
+        let (st, t) = call(&app, "POST", &format!("/api/channels/{voice}/voice-token"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(t["token"].as_str().unwrap().split('.').count() == 3);
+        let (st, _) = call(&app, "POST", &format!("/api/channels/{text}/voice-token"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn remote_desktop_requires_mutual_close_and_consent() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state);
+        let (ta, ida) = register(&app, "alice").await;
+        let (tb, idb) = register(&app, "bob").await;
+        let _host_ws = hub.register(&idb).await; // bob is online
+        let _ctrl_ws = hub.register(&ida).await;
+
+        // not friends at all
+        let (st, _) = call(&app, "POST", "/api/remote/request", Some(&ta), json!({"host_id": idb})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // friends, but not close
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "bob"})).await;
+        let (st, _) = call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", "/api/remote/request", Some(&ta), json!({"host_id": idb})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // one-sided close is still not enough
+        call(&app, "PUT", &format!("/api/friends/{idb}/close"), Some(&ta), json!({"close": true})).await;
+        let (st, _) = call(&app, "POST", "/api/remote/request", Some(&ta), json!({"host_id": idb})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // mutual close: request goes through but nothing is active until the host accepts
+        call(&app, "PUT", &format!("/api/friends/{ida}/close"), Some(&tb), json!({"close": true})).await;
+        let (st, r) = call(&app, "POST", "/api/remote/request", Some(&ta), json!({"host_id": idb})).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        let sid = r["id"].as_str().unwrap().to_string();
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT, "no token before consent");
+
+        // the controller cannot approve their own request
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/respond"), Some(&ta), json!({"accept": true, "mode": "control"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // host accepts view-only
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/respond"), Some(&tb), json!({"accept": true, "mode": "view"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, t) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(t["role"], "controller");
+        assert_eq!(t["mode"], "view");
+        let (st, t) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(t["role"], "host");
+
+        // a fresh request (e.g. after a client restart) supersedes the open session
+        let (st, r2) = call(&app, "POST", "/api/remote/request", Some(&ta), json!({"host_id": idb})).await;
+        assert_eq!(st, StatusCode::OK, "{r2}");
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT, "superseded session is ended");
+        let sid = r2["id"].as_str().unwrap().to_string();
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT, "new session still needs consent");
+        call(&app, "POST", &format!("/api/remote/{sid}/respond"), Some(&tb), json!({"accept": true, "mode": "view"})).await;
+
+        // revoking Close Friend kills the session immediately
+        call(&app, "PUT", &format!("/api/friends/{ida}/close"), Some(&tb), json!({"close": false})).await;
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn remote_host_can_deny_and_offline_host_is_rejected() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state);
+        let (ta, ida) = register(&app, "carol").await;
+        let (tb, idb) = register(&app, "dave").await;
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "dave"})).await;
+        call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await;
+        call(&app, "PUT", &format!("/api/friends/{idb}/close"), Some(&ta), json!({"close": true})).await;
+        call(&app, "PUT", &format!("/api/friends/{ida}/close"), Some(&tb), json!({"close": true})).await;
+        let (st, _) = call(&app, "POST", "/api/remote/request", Some(&ta), json!({"host_id": idb})).await;
+        assert_eq!(st, StatusCode::CONFLICT, "offline host");
+        let _ws = hub.register(&idb).await;
+        let (_, r) = call(&app, "POST", "/api/remote/request", Some(&ta), json!({"host_id": idb})).await;
+        let sid = r["id"].as_str().unwrap();
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/respond"), Some(&tb), json!({"accept": false})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn voice_presence_and_refresh() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (ta, ida) = register(&app, "erin").await;
+        let (tb, _) = register(&app, "frank").await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name": "G"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let voice = chans.as_array().unwrap().iter().find(|c| c["kind"] == "voice").unwrap()["id"].as_str().unwrap().to_string();
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        let mut watcher = hub.register(&ida).await;
+        // joining a text channel as voice is ignored
+        api::handle_client_msg(&state, &ida, 1, &json!({"t":"voice.join","d":{"channel_id":text}}).to_string()).await;
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap.as_array().unwrap().len(), 0);
+
+        api::handle_client_msg(&state, &ida, 1, &json!({"t":"voice.join","d":{"channel_id":voice}}).to_string()).await;
+        let evt: Value = serde_json::from_str(&watcher.recv().await.unwrap()).unwrap();
+        assert_eq!(evt["t"], "voice.state");
+        assert_eq!(evt["d"]["joined"], true);
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap[0]["username"], "erin");
+        assert_eq!(snap[0]["sharing"], false);
+        api::handle_client_msg(&state, &ida, 1, &json!({
+            "t": "voice.self_state", "d": {"sharing": true, "camera_on": true}
+        }).to_string()).await;
+        let evt: Value = serde_json::from_str(&watcher.recv().await.unwrap()).unwrap();
+        assert_eq!(evt["d"]["sharing"], true);
+        assert_eq!(evt["d"]["camera_on"], true);
+        api::handle_client_msg(&state, &ida, 1, &json!({
+            "t": "voice.self_state", "d": {"self_muted": true}
+        }).to_string()).await;
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap[0]["camera_on"], true);
+        assert_eq!(snap[0]["sharing"], true);
+        assert_eq!(snap[0]["self_muted"], true);
+
+        // an older socket closing must not drop the newer connection's state
+        api::handle_client_msg(&state, &ida, 0, &json!({"t":"voice.leave"}).to_string()).await;
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap.as_array().unwrap().len(), 1);
+        api::handle_client_msg(&state, &ida, 1, &json!({"t":"voice.leave"}).to_string()).await;
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap.as_array().unwrap().len(), 0);
+
+        // outsiders cannot read voice presence; refresh returns a working token
+        let (tc, _) = register(&app, "gina").await;
+        let (st, _) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tc), Value::Null).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, r) = call(&app, "POST", "/api/auth/refresh", Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, me) = call(&app, "GET", "/api/me", Some(r["token"].as_str().unwrap()), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(me["username"], "erin");
+    }
+
+    #[tokio::test]
+    async fn remote_end_and_revoke_evict_livekit_room() {
+        use std::sync::{Arc, Mutex};
+
+        let evicted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = evicted.clone();
+        let lk_app = Router::new().route(
+            "/twirp/livekit.RoomService/DeleteRoom",
+            post(move |body: axum::body::Bytes| {
+                let sink = sink.clone();
+                async move {
+                    // Twirp protobuf body contains the room name string; store raw UTF-8 lossily for assertion.
+                    sink.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
+                    (StatusCode::OK, [("content-type", "application/protobuf")], Vec::<u8>::new())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, lk_app).await;
+        });
+
+        let mut state = test_state().await;
+        state.config.livekit_http_url = format!("http://{addr}");
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (ta, ida) = register(&app, "hostuser").await;
+        let (tb, idb) = register(&app, "ctrluser").await;
+        let mut host_ws = hub.register(&ida).await;
+        let mut ctrl_ws = hub.register(&idb).await;
+
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "ctrluser"})).await;
+        call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await;
+        call(&app, "PUT", &format!("/api/friends/{idb}/close"), Some(&ta), json!({"close": true})).await;
+        call(&app, "PUT", &format!("/api/friends/{ida}/close"), Some(&tb), json!({"close": true})).await;
+
+        // Session 1: ended explicitly via /api/remote/{id}/end -> notifies BOTH sides & deletes LiveKit room
+        let (st, r1) = call(&app, "POST", "/api/remote/request", Some(&tb), json!({"host_id": ida})).await;
+        assert_eq!(st, StatusCode::OK);
+        let sid1 = r1["id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/api/remote/{sid1}/respond"), Some(&ta), json!({"accept": true, "mode": "view"})).await;
+        while host_ws.try_recv().is_ok() {}
+        while ctrl_ws.try_recv().is_ok() {}
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid1}/end"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let e_host: Value = serde_json::from_str(&host_ws.recv().await.unwrap()).unwrap();
+        let e_ctrl: Value = serde_json::from_str(&ctrl_ws.recv().await.unwrap()).unwrap();
+        assert_eq!(e_host["t"], "remote.ended");
+        assert_eq!(e_ctrl["t"], "remote.ended");
+        assert!(evicted.lock().unwrap().iter().any(|b| b.contains(&format!("remote-{sid1}"))));
+
+        // Session 2: host drops offline -> end_sessions_for_user ends session & deletes LiveKit room
+        let (_, r2) = call(&app, "POST", "/api/remote/request", Some(&tb), json!({"host_id": ida})).await;
+        let sid2 = r2["id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/api/remote/{sid2}/respond"), Some(&ta), json!({"accept": true, "mode": "control"})).await;
+        remote::end_sessions_for_user(&state, &ida).await.unwrap();
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid2}/token"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(evicted.lock().unwrap().iter().any(|b| b.contains(&format!("remote-{sid2}"))));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn auth_rate_limiter_blocks_burst() {
+        let mut state = test_state().await;
+        state.auth_limiter = auth::AuthRateLimiter::new(Duration::from_secs(60), 3);
+        let app = router(state);
+        for i in 0..3 {
+            let (st, _) = call(&app, "POST", "/api/auth/login", None, json!({"username": format!("u{i}"), "password": "wrongpassword"})).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        let (st, _) = call(&app, "POST", "/api/auth/login", None, json!({"username": "u3", "password": "wrongpassword"})).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn guild_roles_moderation_and_message_lifecycle() {
+        let state = test_state().await;
+        let app = router(state);
+        let (to, ido) = register(&app, "owner1").await;
+        let (ta, ida) = register(&app, "admin1").await;
+        let (tm, idm) = register(&app, "member1").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "OldName"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        let code = g["invite_code"].as_str().unwrap().to_string();
+
+        call(&app, "POST", "/api/guilds/join", Some(&ta), json!({"code": code})).await;
+        call(&app, "POST", "/api/guilds/join", Some(&tm), json!({"code": code})).await;
+
+        // member cannot create channels or rename guild
+        let (st, _) = call(&app, "PATCH", &format!("/api/guilds/{gid}"), Some(&tm), json!({"name": "Hack"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // owner promotes admin1 -> admin1 can rename guild, create/rename/delete channel
+        let (st, _) = call(&app, "PUT", &format!("/api/guilds/{gid}/members/{ida}/role"), Some(&to), json!({"role": "admin"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, g2) = call(&app, "PATCH", &format!("/api/guilds/{gid}"), Some(&ta), json!({"name": "NewName"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(g2["name"], "NewName");
+        let (st, ch) = call(&app, "POST", &format!("/api/guilds/{gid}/channels"), Some(&ta), json!({"name": "dev", "kind": "text"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let cid = ch["id"].as_str().unwrap().to_string();
+        let (st, ch2) = call(&app, "PATCH", &format!("/api/guilds/{gid}/channels/{cid}"), Some(&ta), json!({"name": "engineering"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ch2["name"], "engineering");
+
+        // message edit (author only) & delete (admin can moderate others' messages)
+        let (st, m) = call(&app, "POST", &format!("/api/channels/{cid}/messages"), Some(&tm), json!({"content": "typo"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let mid = m["id"].as_str().unwrap().to_string();
+        let (st, _) = call(&app, "PATCH", &format!("/api/channels/{cid}/messages/{mid}"), Some(&ta), json!({"content": "hijack"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, m2) = call(&app, "PATCH", &format!("/api/channels/{cid}/messages/{mid}"), Some(&tm), json!({"content": "fixed"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(m2["content"], "fixed");
+        assert!(m2["edited_at"].is_i64());
+        let (st, _) = call(&app, "DELETE", &format!("/api/channels/{cid}/messages/{mid}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // admin cannot kick owner, CAN ban regular member
+        let (st, _) = call(&app, "DELETE", &format!("/api/guilds/{gid}/members/{ido}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "DELETE", &format!("/api/guilds/{gid}/members/{idm}?ban=true"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", "/api/guilds/join", Some(&tm), json!({"code": code})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // admin can leave, owner cannot leave (must delete)
+        let (st, _) = call(&app, "POST", &format!("/api/guilds/{gid}/leave"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", &format!("/api/guilds/{gid}/leave"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = call(&app, "DELETE", &format!("/api/guilds/{gid}"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn friends_blocks_dms_and_password_change() {
+        let state = test_state().await;
+        let app = router(state);
+        let (ta, ida) = register(&app, "dm_alice").await;
+        let (tb, idb) = register(&app, "dm_bob").await;
+
+        // cannot DM before being friends
+        let (st, _) = call(&app, "POST", &format!("/api/dms/{idb}/messages"), Some(&ta), json!({"content": "hi"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // send & cancel outgoing friend request
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "dm_bob"})).await;
+        let (st, _) = call(&app, "DELETE", &format!("/api/friends/{idb}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // become friends -> DM send, edit, list, delete
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "dm_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await;
+        let (st, dm) = call(&app, "POST", &format!("/api/dms/{idb}/messages"), Some(&ta), json!({"content": "hello bob"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let dmid = dm["id"].as_str().unwrap().to_string();
+        let (st, dm2) = call(&app, "PATCH", &format!("/api/dms/{idb}/messages/{dmid}"), Some(&ta), json!({"content": "hello bob!"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dm2["content"], "hello bob!");
+        let (st, hist) = call(&app, "GET", &format!("/api/dms/{ida}/messages"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hist[0]["content"], "hello bob!");
+        let (st, _) = call(&app, "DELETE", &format!("/api/dms/{idb}/messages/{dmid}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // block removes friendship and blocks future friend requests & DMs
+        let (st, _) = call(&app, "POST", &format!("/api/blocks/{idb}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", "/api/friends", Some(&tb), json!({"username": "dm_alice"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "POST", &format!("/api/dms/{ida}/messages"), Some(&tb), json!({"content": "hey"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "DELETE", &format!("/api/blocks/{idb}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // change password -> old fails, new works
+        let (st, _) = call(&app, "POST", "/api/me/password", Some(&ta), json!({"current_password": "wrong", "new_password": "newpassword123"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "POST", "/api/me/password", Some(&ta), json!({"current_password": "password123", "new_password": "newpassword123"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", "/api/auth/login", None, json!({"username": "dm_alice", "password": "newpassword123"})).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn password_recovery_rotates_codes_and_invalidates_sessions() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (token, id) = register(&app, "recover_me").await;
+        let generate = |password: &str| call(&app, "POST", "/api/me/recovery-code", Some(&token),
+            json!({"current_password": password}));
+        assert_eq!(generate("wrong").await.0, StatusCode::FORBIDDEN);
+        let (_, first) = generate("password123").await;
+        let (_, second) = generate("password123").await;
+        let reset = |code: &Value| call(&app, "POST", "/api/auth/reset-password", None,
+            json!({"username": "recover_me", "code": code, "new_password": "updated_password"}));
+        assert_eq!(reset(&first["code"]).await.0, StatusCode::BAD_REQUEST);
+        sqlx::query("UPDATE users SET recovery_expires_at = 0 WHERE id = ?").bind(&id).execute(&state.db).await.unwrap();
+        assert_eq!(reset(&second["code"]).await.0, StatusCode::BAD_REQUEST);
+        let (_, third) = generate("password123").await;
+        let mut rx = state.hub.register(&id).await;
+        assert_eq!(reset(&third["code"]).await.0, StatusCode::OK);
+        assert!(rx.recv().await.is_none());
+        assert_eq!(reset(&third["code"]).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "POST", "/api/auth/refresh", Some(&token), Value::Null).await.0, StatusCode::UNAUTHORIZED);
+        let login = |password: &str| call(&app, "POST", "/api/auth/login", None,
+            json!({"username": "recover_me", "password": password}));
+        assert_eq!(login("password123").await.0, StatusCode::UNAUTHORIZED);
+        let (status, data) = login("updated_password").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/auth/refresh", data["token"].as_str(), Value::Null).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn attachments_upload_access_control_and_sanitization() {
+        let state = test_state().await;
+        let app = router(state);
+        let (ta, _) = register(&app, "up_alice").await;
+        let (tb, _) = register(&app, "up_bob").await;
+        let (tc, _) = register(&app, "up_outsider").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name": "Files"})).await;
+        let gid = g["id"].as_str().unwrap();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // Upload an SVG (should be downgraded to application/octet-stream to prevent stored XSS)
+        let boundary = "----pxcordtest";
+        let multipart_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\nchannel\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"scope_id\"\r\n\r\n{text}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"evil.svg\"\r\nContent-Type: image/svg+xml\r\n\r\n<svg onload=alert(1)/>\r\n\
+             --{boundary}--\r\n"
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/uploads")
+            .header("authorization", format!("Bearer {ta}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(multipart_body))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let up: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(up["mime"], "application/octet-stream");
+        let aid = up["id"].as_str().unwrap().to_string();
+
+        // Attach to message with empty caption
+        let (st, msg) = call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&ta), json!({"attachment_id": aid})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(msg["attachment"]["filename"], "evil.svg");
+
+        // Guild member can download with nosniff; outsider gets 403
+        let req_ok = Request::builder()
+            .method("GET")
+            .uri(format!("/api/uploads/{aid}"))
+            .header("authorization", format!("Bearer {tb}"))
+            .body(Body::empty())
+            .unwrap();
+        let res_ok = app.clone().oneshot(req_ok).await.unwrap();
+        assert_eq!(res_ok.status(), StatusCode::OK);
+        assert_eq!(res_ok.headers().get("x-content-type-options").unwrap(), "nosniff");
+
+        let req_deny = Request::builder()
+            .method("GET")
+            .uri(format!("/api/uploads/{aid}"))
+            .header("authorization", format!("Bearer {tc}"))
+            .body(Body::empty())
+            .unwrap();
+        let res_deny = app.clone().oneshot(req_deny).await.unwrap();
+        assert_eq!(res_deny.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn replies_reactions_search_and_user_profiles() {
+        let state = test_state().await;
+        let app = router(state);
+        let (ta, ida) = register(&app, "prof_alice").await;
+        let (tb, _) = register(&app, "prof_bob").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name": "Rich"})).await;
+        let gid = g["id"].as_str().unwrap();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // Post original message & reply to it
+        let (st, m1) = call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&ta), json!({"content": "100% Rust_test ready"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let m1_id = m1["id"].as_str().unwrap().to_string();
+        let (st, m2) = call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&tb), json!({"content": "looks awesome", "reply_to_id": m1_id})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(m2["reply_to"]["id"], m1_id);
+        assert_eq!(m2["reply_to"]["author"], "prof_alice");
+
+        // Invalid reply_to_id is rejected
+        let (st, _) = call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&tb), json!({"content": "bad", "reply_to_id": "nonexistent"})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Reactions: alice & bob react with 👍, then alice toggles off
+        let (st, r1) = call(&app, "PUT", &format!("/api/channels/{text}/messages/{m1_id}/reactions"), Some(&ta), json!({"emoji": "👍"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(r1["added"], true);
+        assert_eq!(r1["count"], 1);
+        let (st, r2) = call(&app, "PUT", &format!("/api/channels/{text}/messages/{m1_id}/reactions"), Some(&tb), json!({"emoji": "👍"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(r2["count"], 2);
+        let (st, r3) = call(&app, "PUT", &format!("/api/channels/{text}/messages/{m1_id}/reactions"), Some(&ta), json!({"emoji": "👍"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(r3["added"], false);
+        assert_eq!(r3["count"], 1);
+
+        // Search respects literal % and _ without wildcard blowup
+        let (st, found) = call(&app, "GET", &format!("/api/channels/{text}/messages?q=100%25%20Rust_test"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(found.as_array().unwrap().len(), 1);
+        assert_eq!(found[0]["id"], m1_id);
+        assert_eq!(found[0]["reactions"][0]["emoji"], "👍");
+        assert_eq!(found[0]["reactions"][0]["count"], 1);
+        assert_eq!(found[0]["reactions"][0]["me"], false);
+
+        // Profile custom status
+        let (st, prof) = call(&app, "PATCH", "/api/me", Some(&ta), json!({"status_text": "Playing GTA Online"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(prof["status_text"], "Playing GTA Online");
+
+        let (_, updated) = call(&app, "PATCH", "/api/me", Some(&ta), json!({"bio": "About me"})).await;
+        assert_eq!(updated["status_text"], "Playing GTA Online");
+        let (_, cleared) = call(&app, "PATCH", "/api/me", Some(&ta), json!({"status_text": ""})).await;
+        assert_eq!(cleared["bio"], "About me");
+        assert!(cleared["status_text"].is_null());
+        call(&app, "PATCH", "/api/me", Some(&ta), json!({"status_text": "Playing GTA Online"})).await;
+
+        // Avatar upload rejects fake SVG and accepts real PNG header
+        let boundary = "----avtest";
+        let bad_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.svg\"\r\nContent-Type: image/png\r\n\r\n<svg/>\r\n--{boundary}--\r\n"
+        );
+        let req_bad = Request::builder()
+            .method("POST")
+            .uri("/api/me/avatar")
+            .header("authorization", format!("Bearer {ta}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(bad_body))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req_bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        let mut png_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .into_bytes();
+        png_body.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0]);
+        png_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let req_ok = Request::builder()
+            .method("POST")
+            .uri("/api/me/avatar")
+            .header("authorization", format!("Bearer {ta}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(png_body))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req_ok).await.unwrap().status(), StatusCode::OK);
+
+        let req_get = Request::builder().method("GET").uri(format!("/api/users/{ida}/avatar")).body(Body::empty()).unwrap();
+        let res_get = app.clone().oneshot(req_get).await.unwrap();
+        assert_eq!(res_get.status(), StatusCode::OK);
+        assert_eq!(res_get.headers().get("content-type").unwrap(), "image/png");
+
+        let (st, _) = call(&app, "DELETE", "/api/me/avatar", Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let req_gone = Request::builder().method("GET").uri(format!("/api/users/{ida}/avatar")).body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req_gone).await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn friend_voice_and_online_summary_respect_visibility() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (ta, a) = register(&app, "voice_alice").await;
+        let (tb, _) = register(&app, "voice_bob").await;
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "voice_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{a}/accept"), Some(&tb), Value::Null).await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name":"Squad"})).await;
+        let gid = g["id"].as_str().unwrap();
+        let (_, channels) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let room = channels.as_array().unwrap().iter().find(|c| c["kind"] == "voice").unwrap();
+        let _ws = state.hub.register(&a).await;
+        api::handle_client_msg(&state, &a, 1, &json!({"t":"voice.join","d":{"channel_id":room["id"]}}).to_string()).await;
+        let summary = format!("/api/guilds/{gid}/online");
+        assert_eq!(call(&app, "GET", &summary, Some(&tb), Value::Null).await.0, StatusCode::FORBIDDEN);
+        let (_, friends) = call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await;
+        assert!(friends["friends"][0]["voice"].is_null());
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code":g["invite_code"]})).await;
+        let (_, friends) = call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await;
+        assert_eq!(friends["friends"][0]["voice"]["channel_id"], room["id"]);
+        let (_, online) = call(&app, "GET", &summary, Some(&tb), Value::Null).await;
+        assert_eq!(online["online"], 1);
+        assert_eq!(online["members"][0]["id"], a);
+        let (_, roles) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&ta), Value::Null).await;
+        let everyone = roles.as_array().unwrap().iter().find(|r| r["is_default"] == true).unwrap();
+        let path = format!("/api/guilds/{gid}/channels/{}/overrides/{}",
+            room["id"].as_str().unwrap(), everyone["id"].as_str().unwrap());
+        let deny = json!({"allow_perms": 0, "deny_perms": roles::PERM_VIEW_CHANNEL});
+        assert_eq!(call(&app, "PUT", &path, Some(&ta), deny).await.0, StatusCode::OK);
+        assert!(call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await.1["friends"][0]["voice"].is_null());
+        assert_eq!(call(&app, "DELETE", &path, Some(&ta), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await.1["friends"][0]["voice"]["guild_name"], "Squad");
+        sqlx::query("UPDATE users SET presence_status='invisible' WHERE id=?").bind(&a).execute(&state.db).await.unwrap();
+        assert_eq!(call(&app, "GET", &summary, Some(&tb), Value::Null).await.1["online"], 0);
+        assert!(call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await.1["friends"][0]["voice"].is_null());
+    }
+
+    #[tokio::test]
+    async fn games_catalog_activity_and_dm_calls() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (ta, ida) = register(&app, "gamer_a").await;
+        let (tb, idb) = register(&app, "gamer_b").await;
+
+        // Server-stored games catalog & SVG logo
+        let (st, list) = call(&app, "GET", "/api/games", Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let arr = list.as_array().unwrap();
+        assert!(arr.len() >= 25);
+        assert!(arr.iter().any(|g| g["id"] == "cs2" && g["name"] == "Counter-Strike 2"));
+        let req_ico = Request::builder().method("GET").uri("/api/games/cs2/icon").body(Body::empty()).unwrap();
+        let res_ico = app.clone().oneshot(req_ico).await.unwrap();
+        assert_eq!(res_ico.status(), StatusCode::OK);
+        assert_eq!(res_ico.headers().get("content-type").unwrap(), "image/svg+xml; charset=utf-8");
+
+        // Become friends & come online
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "gamer_b"})).await;
+        call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await;
+        let _wsa = hub.register(&ida).await;
+        let mut wsb = hub.register(&idb).await;
+
+        // Game activity broadcast via WebSocket
+        api::handle_client_msg(&state, &ida, 1, &json!({"t": "activity.update", "d": {"game_id": "valorant"}}).to_string()).await;
+        let evt: Value = serde_json::from_str(&wsb.recv().await.unwrap()).unwrap();
+        assert_eq!(evt["t"], "activity.update");
+        assert_eq!(evt["d"]["activity"]["game_id"], "valorant");
+        assert_eq!(evt["d"]["activity"]["name"], "VALORANT");
+        let (_, friends) = call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await;
+        assert_eq!(friends["friends"][0]["activity"]["game_id"], "valorant");
+
+        // 1-on-1 DM Call lifecycle: start -> token blocked while ringing -> accept -> token works -> end
+        let (st, c) = call(&app, "POST", "/api/calls", Some(&ta), json!({"peer_id": idb, "video": true})).await;
+        assert_eq!(st, StatusCode::OK, "{c}");
+        let cid = c["id"].as_str().unwrap().to_string();
+        let incoming: Value = serde_json::from_str(&wsb.recv().await.unwrap()).unwrap();
+        assert_eq!(incoming["t"], "call.incoming");
+        assert_eq!(incoming["d"]["id"], cid);
+        assert_eq!(incoming["d"]["video"], true);
+
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/respond"), Some(&ta), json!({"accept": true})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/respond"), Some(&tb), json!({"accept": true})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, tok) = call(&app, "POST", &format!("/api/calls/{cid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(tok["token"].as_str().unwrap().split('.').count() == 3);
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/end"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn custom_roles_permissions_and_voice_moderation() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (to, ido) = register(&app, "rb_owner").await;
+        let (tm, idm) = register(&app, "rb_mod").await;
+        let (tu, idu) = register(&app, "rb_user").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "RBAC Guild"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        let code = g["invite_code"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&tm), json!({"code": code})).await;
+        call(&app, "POST", "/api/guilds/join", Some(&tu), json!({"code": code})).await;
+
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&to), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+        let voice1 = chans.as_array().unwrap().iter().find(|c| c["kind"] == "voice").unwrap()["id"].as_str().unwrap().to_string();
+        let (_, v2) = call(&app, "POST", &format!("/api/guilds/{gid}/channels"), Some(&to), json!({"name": "AFK", "kind": "voice"})).await;
+        let voice2 = v2["id"].as_str().unwrap().to_string();
+
+        // Default roles seeded (@everyone + Moderator)
+        let (st, rlist) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let roles_arr = rlist.as_array().unwrap();
+        let everyone = roles_arr.iter().find(|r| r["is_default"] == true).unwrap();
+        let everyone_id = everyone["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(&app, "DELETE", &format!("/api/guilds/{gid}/roles/{everyone_id}"), Some(&to), Value::Null).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Create custom "Voice Mod" role with VOICE_MUTE_MEMBERS | VOICE_DEAFEN_MEMBERS | VOICE_MOVE_MEMBERS
+        let vm_perms = roles::PERM_VOICE_MUTE_MEMBERS | roles::PERM_VOICE_DEAFEN_MEMBERS | roles::PERM_VOICE_MOVE_MEMBERS;
+        let (st, custom_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/roles"),
+            Some(&to),
+            json!({"name": "Voice Mod", "color": "#f0b232", "permissions": vm_perms}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{custom_role}");
+        let vmid = custom_role["id"].as_str().unwrap().to_string();
+
+        // Assign Voice Mod to rb_mod -> can server-mute/deafen/move rb_user, cannot create channels or moderate owner
+        let (st, _) = call(&app, "PUT", &format!("/api/guilds/{gid}/members/{idm}/roles"), Some(&to), json!({"role_ids": [vmid]})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{gid}/channels"), Some(&tm), json!({"name": "nope", "kind": "text"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{gid}/voice/{ido}"), Some(&tm), json!({"server_muted": true})).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // rb_user joins voice, then rb_mod server-mutes, server-deafens, moves, and disconnects rb_user
+        let mut wsu = hub.register(&idu).await;
+        api::handle_client_msg(&state, &idu, 1, &json!({"t": "voice.join", "d": {"channel_id": voice1}}).to_string()).await;
+        while wsu.try_recv().is_ok() {}
+
+        let (st, res) = call(&app, "POST", &format!("/api/guilds/{gid}/voice/{idu}"), Some(&tm), json!({"server_muted": true, "server_deafened": true})).await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!(res["server_muted"], true);
+        assert_eq!(res["server_deafened"], true);
+
+        let (_, tok) = call(&app, "POST", &format!("/api/channels/{voice1}/voice-token"), Some(&tu), Value::Null).await;
+        assert_eq!(tok["server_muted"], true);
+        assert_eq!(tok["server_deafened"], true);
+
+        // Move to AFK voice channel
+        let (st, moved) = call(&app, "POST", &format!("/api/guilds/{gid}/voice/{idu}"), Some(&tm), json!({"move_channel_id": voice2})).await;
+        assert_eq!(st, StatusCode::OK, "{moved}");
+        assert_eq!(moved["moved_to"], voice2);
+
+        // Disconnect from voice
+        let (st, _) = call(&app, "POST", &format!("/api/guilds/{gid}/voice/{idu}"), Some(&tm), json!({"disconnect": true})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&to), Value::Null).await;
+        assert_eq!(snap.as_array().unwrap().len(), 0);
+
+        // Strip SEND_MESSAGES from @everyone -> rb_user can still READ channel, cannot SEND message
+        let (st, _) = call(
+            &app,
+            "PATCH",
+            &format!("/api/guilds/{gid}/roles/{everyone_id}"),
+            Some(&to),
+            json!({"permissions": roles::PERM_VOICE_CONNECT | roles::PERM_VIEW_CHANNEL}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&tu), json!({"content": "blocked"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "GET", &format!("/api/channels/{text}/messages"), Some(&tu), Value::Null).await.0,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn community_suite_features_end_to_end() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (to, ido) = register(&app, "suite_owner").await;
+        let (tu, idu) = register(&app, "suite_member").await;
+        let (tb, idb) = register(&app, "suite_banned").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "ProGuild"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+
+        // 1. Managed invite link with max_uses=1 -> suite_member joins, suite_banned fails max_uses
+        let (st, inv) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/invites"),
+            Some(&to),
+            json!({"max_uses": 1, "expires_in_secs": 3600}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{inv}");
+        let mcode = inv["code"].as_str().unwrap().to_string();
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tu), json!({"code": mcode})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": mcode})).await.0, StatusCode::BAD_REQUEST);
+
+        // Ban + List Bans + Unban flow
+        let base_code = g["invite_code"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": base_code})).await;
+        assert_eq!(call(&app, "DELETE", &format!("/api/guilds/{gid}/members/{idb}?ban=true"), Some(&to), Value::Null).await.0, StatusCode::OK);
+        let (st, bans) = call(&app, "GET", &format!("/api/guilds/{gid}/bans"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(bans.as_array().unwrap().len(), 1);
+        assert_eq!(call(&app, "DELETE", &format!("/api/guilds/{gid}/bans/{idb}"), Some(&to), Value::Null).await.0, StatusCode::OK);
+
+        // 2. Categories + per-channel overrides (private VIP channel hidden from @everyone)
+        let (st, cat) = call(&app, "POST", &format!("/api/guilds/{gid}/categories"), Some(&to), json!({"name": "Staff Only"})).await;
+        assert_eq!(st, StatusCode::OK, "{cat}");
+        let cat_id = cat["id"].as_str().unwrap().to_string();
+        let (st, secret_ch) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&to),
+            json!({"name": "secret", "kind": "text", "category_id": cat_id}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{secret_ch}");
+        let secret_id = secret_ch["id"].as_str().unwrap().to_string();
+
+        let (_, roles_val) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&to), Value::Null).await;
+        let everyone_id = roles_val.as_array().unwrap().iter().find(|r| r["is_default"] == true).unwrap()["id"].as_str().unwrap().to_string();
+
+        let (st, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/channels/{secret_id}/overrides/{everyone_id}"),
+            Some(&to),
+            json!({"allow_perms": 0, "deny_perms": roles::PERM_VIEW_CHANNEL}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // suite_member cannot see or read #secret
+        let (_, mem_chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&tu), Value::Null).await;
+        assert!(!mem_chans.as_array().unwrap().iter().any(|c| c["id"] == secret_id));
+        assert_eq!(call(&app, "GET", &format!("/api/channels/{secret_id}/messages"), Some(&tu), Value::Null).await.0, StatusCode::FORBIDDEN);
+
+        // 3. Voice channel settings: password, user_limit, bitrate + AFK channel
+        let (st, vch) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&to),
+            json!({"name": "VIP Voice", "kind": "voice", "user_limit": 1, "bitrate": 128000, "password": "secret42"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{vch}");
+        let vid = vch["id"].as_str().unwrap().to_string();
+        assert_eq!(vch["has_password"], true);
+        assert_eq!(vch["bitrate"], 128000);
+        assert_eq!(vch["user_limit"], 1);
+        // Wrong/missing password rejected for non-admin; correct password succeeds
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{vid}/voice-token"), Some(&tu), json!({"password": "wrong"})).await.0, StatusCode::FORBIDDEN);
+        let (st, tok) = call(&app, "POST", &format!("/api/channels/{vid}/voice-token"), Some(&tu), json!({"password": "secret42"})).await;
+        assert_eq!(st, StatusCode::OK, "{tok}");
+        assert_eq!(tok["bitrate"], 128000);
+
+        // Guild AFK setting
+        let (st, gupd) = call(&app, "PATCH", &format!("/api/guilds/{gid}"), Some(&to), json!({"afk_channel_id": vid, "afk_timeout_secs": 120})).await;
+        assert_eq!(st, StatusCode::OK, "{gupd}");
+        assert_eq!(gupd["afk_channel_id"], vid);
+        assert_eq!(gupd["afk_timeout_secs"], 120);
+
+        // 4. Member Timeout blocks messaging
+        let general = mem_chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+        let (st, _) = call(&app, "PUT", &format!("/api/guilds/{gid}/members/{idu}/timeout"), Some(&to), json!({"duration_secs": 300})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "muted!"})).await.0, StatusCode::FORBIDDEN);
+        // Clear timeout -> messaging works again
+        assert_eq!(call(&app, "PUT", &format!("/api/guilds/{gid}/members/{idu}/timeout"), Some(&to), json!({"duration_secs": 0})).await.0, StatusCode::OK);
+        let (st, m) = call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "hello world"})).await;
+        assert_eq!(st, StatusCode::OK, "{m}");
+        let mid = m["id"].as_str().unwrap().to_string();
+
+        // 5. Pinned messages & Threads
+        assert_eq!(call(&app, "PUT", &format!("/api/channels/{general}/pins/{mid}"), Some(&to), Value::Null).await.0, StatusCode::OK);
+        let (st, pins) = call(&app, "GET", &format!("/api/channels/{general}/pins"), Some(&tu), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pins.as_array().unwrap().len(), 1);
+
+        let (st, thread) = call(&app, "POST", &format!("/api/channels/{general}/messages/{mid}/thread"), Some(&tu), json!({"name": "Discussion"})).await;
+        assert_eq!(st, StatusCode::OK, "{thread}");
+        let tid = thread["id"].as_str().unwrap().to_string();
+        let (st, tmsg) = call(&app, "POST", &format!("/api/threads/{tid}/messages"), Some(&to), json!({"content": "Inside thread!"})).await;
+        assert_eq!(st, StatusCode::OK, "{tmsg}");
+        let (_, tlist) = call(&app, "GET", &format!("/api/threads/{tid}/messages"), Some(&tu), Value::Null).await;
+        assert_eq!(tlist.as_array().unwrap().len(), 1);
+
+        let nick_path = format!("/api/guilds/{gid}/members/{idu}/nickname");
+        let (st, _) = call(&app, "PUT", &nick_path, Some(&tu), json!({"nickname": "Test"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "PUT", &nick_path, Some(&to), json!({"nickname": "Test"})).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 6. Presence status (DND / Invisible)
+        let (st, me_upd) = call(&app, "PATCH", "/api/me", Some(&tu), json!({"presence_status": "invisible"})).await;
+        assert_eq!(st, StatusCode::OK, "{me_upd}");
+        assert_eq!(me_upd["presence_status"], "invisible");
+        let mut wsu = hub.register(&idu).await;
+        hub.set_presence_pref(&idu, "invisible").await;
+        hub.set_activity(&idu, crate::hub::GameActivity {
+            game_id: "private".into(), name: "Private Game".into(), started_at: 1, socket: 0,
+        }).await;
+        let (_, mems) = call(&app, "GET", &format!("/api/guilds/{gid}/members"), Some(&to), Value::Null).await;
+        let mem_u = mems.as_array().unwrap().iter().find(|x| x["id"] == idu).unwrap();
+        assert_eq!(mem_u["online"], false);
+        assert_eq!(mem_u["presence_status"], "offline");
+        assert!(mem_u["activity"].is_null());
+        assert_eq!(mem_u["nickname"], "Test");
+        let mut owner_events = hub.register(&ido).await;
+        let activity = hub.get_activity(&idu).await;
+        crate::games::broadcast_activity(&state, &idu, activity.as_ref()).await;
+        assert!(owner_events.try_recv().is_err(), "invisible activity leaked to guild");
+        hub.set_presence_pref(&idu, "online").await;
+        crate::games::broadcast_activity(&state, &idu, activity.as_ref()).await;
+        assert!(owner_events.try_recv().unwrap().contains("Private Game"));
+        hub.set_presence_pref(&idu, "invisible").await;
+        drop(owner_events);
+
+        // 7. TeamSpeak Poke & Soundboard & Whisper Lists
+        let (st, _) = call(&app, "POST", &format!("/api/poke/{idu}"), Some(&to), json!({"message": "Jump in!", "guild_id": gid})).await;
+        assert_eq!(st, StatusCode::OK);
+        let mut saw_poke = false;
+        while let Ok(raw) = wsu.try_recv() {
+            if raw.contains("\"user.poke\"") && raw.contains("Jump in!") {
+                saw_poke = true;
+            }
+        }
+        assert!(saw_poke, "expected user.poke event");
+
+        // Join voice and play built-in soundboard clip + start/stop whisper
+        api::handle_client_msg(&state, &idu, 2, &json!({"t": "voice.join", "d": {"channel_id": vid}}).to_string()).await;
+        let (st, sounds) = call(&app, "GET", &format!("/api/guilds/{gid}/soundboard"), Some(&tu), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(sounds.as_array().unwrap().len() >= 6);
+        let (st, _) = call(&app, "POST", &format!("/api/guilds/{gid}/soundboard/play"), Some(&tu), json!({"sound_id": "builtin:airhorn"})).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, wh) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/voice/whisper/start"),
+            Some(&to),
+            json!({"target_channel_ids": [vid]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{wh}");
+        assert_eq!(wh["recipient_count"], 1);
+        assert_eq!(call(&app, "POST", &format!("/api/guilds/{gid}/voice/whisper/stop"), Some(&to), Value::Null).await.0, StatusCode::OK);
+
+        // 8. Audit Log captured our server actions
+        let (st, logs) = call(&app, "GET", &format!("/api/guilds/{gid}/audit-logs"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(logs.as_array().unwrap().len() >= 5);
+    }
+
+    #[tokio::test]
+    async fn server_pro_suite_end_to_end() {
+        let state = test_state().await;
+        let app = router(state);
+        let (to, _ido) = register(&app, "pro_owner").await;
+        let (tu, idu) = register(&app, "pro_member").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "AlphaHQ"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        let invite = g["invite_code"].as_str().unwrap().to_string();
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tu), json!({"code": invite})).await.0, StatusCode::OK);
+
+        // 1. Server description + User bio
+        let (st, gupd) = call(&app, "PATCH", &format!("/api/guilds/{gid}"), Some(&to), json!({"description": "Competitive gaming hub"})).await;
+        assert_eq!(st, StatusCode::OK, "{gupd}");
+        assert_eq!(gupd["description"], "Competitive gaming hub");
+
+        let (st, me_upd) = call(&app, "PATCH", "/api/me", Some(&tu), json!({"bio": "FPS player & Rust fan"})).await;
+        assert_eq!(st, StatusCode::OK, "{me_upd}");
+        assert_eq!(me_upd["bio"], "FPS player & Rust fan");
+
+        // 2. Role Hoist & Role Icon
+        let (st, role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/roles"),
+            Some(&to),
+            json!({"name": "VIP", "color": "#f1c40f", "permissions": 0, "hoist": true, "icon": "👑"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{role}");
+        assert_eq!(role["hoist"], true);
+        assert_eq!(role["icon"], "👑");
+        let rid = role["id"].as_str().unwrap().to_string();
+
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid}/members/{idu}/roles"), Some(&to), json!({"role_ids": [rid]})).await.0,
+            StatusCode::OK
+        );
+        let (_, mems) = call(&app, "GET", &format!("/api/guilds/{gid}/members"), Some(&to), Value::Null).await;
+        let mem_u = mems.as_array().unwrap().iter().find(|x| x["id"] == idu).unwrap();
+        assert_eq!(mem_u["bio"], "FPS player & Rust fan");
+        assert!(mem_u["joined_at"].as_i64().unwrap() > 0);
+        assert_eq!(mem_u["roles"][0]["hoist"], true);
+        assert_eq!(mem_u["roles"][0]["icon"], "👑");
+
+        // 3. Channel Slowmode (enforcement for normal member, bypass for owner)
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&to), Value::Null).await;
+        let general = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+        let (st, ch_upd) = call(&app, "PATCH", &format!("/api/guilds/{gid}/channels/{general}"), Some(&to), json!({"slowmode_secs": 30})).await;
+        assert_eq!(st, StatusCode::OK, "{ch_upd}");
+        assert_eq!(ch_upd["slowmode_secs"], 30);
+
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "first"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "too fast"})).await.0, StatusCode::BAD_REQUEST);
+        // Owner bypasses slowmode
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&to), json!({"content": "mod 1"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&to), json!({"content": "mod 2"})).await.0, StatusCode::OK);
+        // Disable slowmode before AutoMod test
+        assert_eq!(call(&app, "PATCH", &format!("/api/guilds/{gid}/channels/{general}"), Some(&to), json!({"slowmode_secs": 0})).await.0, StatusCode::OK);
+
+        // 4. AutoMod (word filter, link blocker, max mentions, and timeout action)
+        let (st, am) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/automod"),
+            Some(&to),
+            json!({
+                "enabled": true,
+                "blocked_words": ["scamcoin"],
+                "block_links": true,
+                "max_mentions": 2,
+                "action": "block",
+                "timeout_secs": 120
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{am}");
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "buy ScamCoin now"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "visit evil.com now"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "@aaa @bbb @ccc hi"})).await.0, StatusCode::FORBIDDEN);
+        // Clean message allowed; owner bypasses word filter
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "hello friends"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&to), json!({"content": "owner scamcoin ok"})).await.0, StatusCode::OK);
+
+        // Switch AutoMod action to timeout -> triggers automatic timeout
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &format!("/api/guilds/{gid}/automod"),
+                Some(&to),
+                json!({"enabled": true, "blocked_words": ["spam"], "block_links": false, "max_mentions": 0, "action": "timeout", "timeout_secs": 120}),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "spam alert"})).await.0, StatusCode::FORBIDDEN);
+        // Now even clean message is blocked due to active timeout
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "clean msg"})).await.0, StatusCode::FORBIDDEN);
+
+        // 5. Ban with reason & delete_message_secs cleanup
+        let (st, ban_res) = call(
+            &app,
+            "DELETE",
+            &format!("/api/guilds/{gid}/members/{idu}?ban=true&reason=Spamming+chat&delete_message_secs=3600"),
+            Some(&to),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ban_res}");
+        assert_eq!(ban_res["deleted_messages"], 2); // "first" and "hello friends"
+        let (st, bans) = call(&app, "GET", &format!("/api/guilds/{gid}/bans"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(bans[0]["reason"], "Spamming chat");
+        assert_eq!(bans[0]["banned_by_name"], "pro_owner");
+
+        // 6. Server Templates (create, preview, apply -> clones category, channel with slowmode, and hoisted role)
+        let (_, cat) = call(&app, "POST", &format!("/api/guilds/{gid}/categories"), Some(&to), json!({"name": "Esports"})).await;
+        let cat_id = cat["id"].as_str().unwrap().to_string();
+        let _ = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&to),
+            json!({"name": "scrims", "kind": "text", "category_id": cat_id, "slowmode_secs": 15}),
+        )
+        .await;
+
+        let (st, tpl) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/templates"),
+            Some(&to),
+            json!({"name": "Gaming Squad", "description": "Ready-to-play layout"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{tpl}");
+        let code = tpl["code"].as_str().unwrap().to_string();
+        assert_eq!(tpl["summary"]["categories"], 1);
+        assert!(tpl["summary"]["channels"].as_i64().unwrap() >= 3);
+
+        let (st, prev) = call(&app, "GET", &format!("/api/templates/{code}"), Some(&tu), Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{prev}");
+        assert_eq!(prev["name"], "Gaming Squad");
+
+        let (st, cloned) = call(&app, "POST", &format!("/api/templates/{code}/apply"), Some(&to), json!({"name": "ClonedHQ"})).await;
+        assert_eq!(st, StatusCode::OK, "{cloned}");
+        let cid = cloned["id"].as_str().unwrap().to_string();
+        let (_, cloned_cats) = call(&app, "GET", &format!("/api/guilds/{cid}/categories"), Some(&to), Value::Null).await;
+        assert_eq!(cloned_cats[0]["name"], "Esports");
+        let (_, cloned_chans) = call(&app, "GET", &format!("/api/guilds/{cid}/channels"), Some(&to), Value::Null).await;
+        let scrim = cloned_chans.as_array().unwrap().iter().find(|c| c["name"] == "scrims").unwrap();
+        assert_eq!(scrim["slowmode_secs"], 15);
+        let (_, cloned_roles) = call(&app, "GET", &format!("/api/guilds/{cid}/roles"), Some(&to), Value::Null).await;
+        let vip = cloned_roles.as_array().unwrap().iter().find(|r| r["name"] == "VIP").unwrap();
+        assert_eq!(vip["hoist"], true);
+        assert_eq!(vip["icon"], "👑");
+    }
+
+    #[tokio::test]
+    async fn governance_quotas_and_security_hardening() {
+        let state = test_state().await;
+        let app = router(state);
+        let (t_admin, _id_admin) = register(&app, "hub_admin").await;
+        let (t_mem, id_mem) = register(&app, "hub_member").await;
+        let (t_mod, id_mod) = register(&app, "hub_helper").await;
+
+        // 1. First server becomes Primary Hub Server
+        let (st, main_g) = call(&app, "POST", "/api/guilds", Some(&t_admin), json!({"name": "MainHub"})).await;
+        assert_eq!(st, StatusCode::OK, "{main_g}");
+        assert_eq!(main_g["is_primary"], true);
+        let main_id = main_g["id"].as_str().unwrap().to_string();
+        let main_inv = main_g["invite_code"].as_str().unwrap().to_string();
+
+        // Regular user cannot create servers before joining or with default @everyone quota (0)
+        assert_eq!(call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Spam1"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&t_mem), json!({"code": main_inv})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&t_mod), json!({"code": main_inv})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Spam2"})).await.0, StatusCode::FORBIDDEN);
+
+        // Regular member without PERM_CREATE_INVITES gets invite_code redacted in list_guilds
+        let (_, mem_guilds) = call(&app, "GET", "/api/guilds", Some(&t_mem), Value::Null).await;
+        assert_eq!(mem_guilds[0]["invite_code"], "");
+
+        // Admin grants a role with max_owned_servers = 2 inside MainHub
+        let (st, creator_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{main_id}/roles"),
+            Some(&t_admin),
+            json!({"name": "Creator", "color": "#23a55a", "permissions": 0, "position": 20, "max_owned_servers": 2}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{creator_role}");
+        assert_eq!(creator_role["max_owned_servers"], 2);
+        let creator_rid = creator_role["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{main_id}/members/{id_mem}/roles"), Some(&t_admin), json!({"role_ids": [creator_rid]})).await.0,
+            StatusCode::OK
+        );
+
+        let (st, pol) = call(&app, "GET", "/api/instance/policy", Some(&t_mem), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pol["quota"]["max_owned_servers"], 2);
+        assert_eq!(pol["quota"]["can_create_servers"], true);
+
+        // Member can create 2 servers, 3rd is blocked
+        let (st, s1) = call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Sub1"})).await;
+        assert_eq!(st, StatusCode::OK, "{s1}");
+        assert_eq!(s1["is_primary"], false);
+        let s1_id = s1["id"].as_str().unwrap().to_string();
+        let s1_inv = s1["invite_code"].as_str().unwrap().to_string();
+        assert_eq!(call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Sub2"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Sub3"})).await.0, StatusCode::FORBIDDEN);
+
+        // Non-primary server owner CANNOT configure max_owned_servers on their server's roles
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{s1_id}/roles"), Some(&t_mem), json!({"name": "Sneaky", "max_owned_servers": 99})).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Privilege Escalation Prevention in Roles
+        let (_, helper_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{main_id}/roles"),
+            Some(&t_admin),
+            json!({"name": "JuniorMod", "permissions": roles::PERM_MANAGE_ROLES, "position": 5}),
+        )
+        .await;
+        let helper_rid = helper_role["id"].as_str().unwrap().to_string();
+        call(&app, "PUT", &format!("/api/guilds/{main_id}/members/{id_mod}/roles"), Some(&t_admin), json!({"role_ids": [helper_rid]})).await;
+
+        // JuniorMod cannot grant PERM_ADMINISTRATOR (does not hold it)
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{main_id}/roles"), Some(&t_mod), json!({"name": "Escalate", "permissions": roles::PERM_ADMINISTRATOR, "position": 2})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        // JuniorMod cannot delete higher-ranked Creator role (pos 20 > pos 5)
+        assert_eq!(
+            call(&app, "DELETE", &format!("/api/guilds/{main_id}/roles/{creator_rid}"), Some(&t_mod), Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. @everyone mention guard + verification_level + invites_paused
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{main_id}/channels"), Some(&t_admin), Value::Null).await;
+        let general = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&t_mem), json!({"content": "@everyone wake up"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&t_admin), json!({"content": "@everyone announcement"})).await.0,
+            StatusCode::OK
+        );
+
+        // Verification level 1 blocks brand-new accounts from chatting; owner bypasses
+        assert_eq!(
+            call(&app, "PATCH", &format!("/api/guilds/{main_id}"), Some(&t_admin), json!({"verification_level": 1, "invites_paused": true})).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&t_mem), json!({"content": "too new"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&t_admin), json!({"content": "admin ok"})).await.0,
+            StatusCode::OK
+        );
+
+        // Paused invites block new joiner
+        let (t_new, _) = register(&app, "latecomer").await;
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&t_new), json!({"code": main_inv})).await.0, StatusCode::FORBIDDEN);
+
+        // 4. Instance Policy: Closed Registration & Auto-Join Primary
+        assert_eq!(
+            call(&app, "PUT", "/api/instance/policy", Some(&t_mem), json!({"registration_mode": "closed"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "PUT", "/api/instance/policy", Some(&t_admin), json!({"registration_mode": "closed"})).await.0,
+            StatusCode::OK
+        );
+        let (st, _) = call(&app, "POST", "/api/auth/register", None, json!({"username": "blocked_reg", "password": "password123"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Re-open with auto_join_primary = true -> new user automatically joins MainHub!
+        assert_eq!(
+            call(&app, "PUT", "/api/instance/policy", Some(&t_admin), json!({"registration_mode": "open", "auto_join_primary": true})).await.0,
+            StatusCode::OK
+        );
+        let (t_auto, _) = register(&app, "auto_joined_user").await;
+        let (_, auto_gs) = call(&app, "GET", "/api/guilds", Some(&t_auto), Value::Null).await;
+        assert!(auto_gs.as_array().unwrap().iter().any(|g| g["id"] == main_id));
+
+        // 5. Ownership Transfer (requires owner password)
+        call(&app, "POST", "/api/guilds/join", Some(&t_mod), json!({"code": s1_inv})).await;
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{s1_id}/transfer"), Some(&t_mem), json!({"target_user_id": id_mod, "password": "wrongpassword"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (st, tr) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{s1_id}/transfer"),
+            Some(&t_mem),
+            json!({"target_user_id": id_mod, "password": "password123"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{tr}");
+        assert_eq!(tr["owner_id"], id_mod);
+    }
+
+    #[tokio::test]
+    async fn default_squad_seed_and_drag_sort() {
+        let mut state = test_state().await;
+        state.config.seed_default_guild = true;
+        let app = router(state);
+
+        // 1. First user registers on fresh deploy -> automatically gets default Squad Hub Server!
+        let (t_owner, owner_id) = register(&app, "founder1").await;
+        let (st, gs) = call(&app, "GET", "/api/guilds", Some(&t_owner), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let arr = gs.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["name"], "Squad");
+        assert_eq!(arr[0]["owner_id"], owner_id);
+        assert_eq!(arr[0]["is_primary"], true);
+        assert!(arr[0]["icon_updated_at"].is_i64());
+        assert!(arr[0]["banner_updated_at"].is_i64());
+        assert!(arr[0]["afk_channel_id"].is_string());
+        let gid = arr[0]["id"].as_str().unwrap().to_string();
+
+        // Bundled Squad icon & banner serve valid WebP images!
+        let icon_req = Request::builder().method("GET").uri(format!("/api/guilds/{gid}/icon")).body(Body::empty()).unwrap();
+        let icon_res = app.clone().oneshot(icon_req).await.unwrap();
+        assert_eq!(icon_res.status(), StatusCode::OK);
+        assert_eq!(icon_res.headers().get("content-type").unwrap(), "image/webp");
+        let banner_req = Request::builder().method("GET").uri(format!("/api/guilds/{gid}/banner")).body(Body::empty()).unwrap();
+        let banner_res = app.clone().oneshot(banner_req).await.unwrap();
+        assert_eq!(banner_res.status(), StatusCode::OK);
+        assert_eq!(banner_res.headers().get("content-type").unwrap(), "image/webp");
+
+        // Verify default categories, channels, roles, and guide messages exist
+        let (_, cats) = call(&app, "GET", &format!("/api/guilds/{gid}/categories"), Some(&t_owner), Value::Null).await;
+        let cat_arr = cats.as_array().unwrap();
+        assert_eq!(cat_arr.len(), 3);
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&t_owner), Value::Null).await;
+        let chan_arr = chans.as_array().unwrap();
+        assert_eq!(chan_arr.len(), 10);
+        let guide_ch = chan_arr.iter().find(|c| c["name"] == "pxcord-guide").unwrap()["id"].as_str().unwrap().to_string();
+        let (_, guide_msgs) = call(&app, "GET", &format!("/api/channels/{guide_ch}/messages"), Some(&t_owner), Value::Null).await;
+        assert_eq!(guide_msgs.as_array().unwrap().len(), 1);
+        assert!(guide_msgs[0]["content"].as_str().unwrap().contains("Pxcord Feature Guide"));
+        assert!(guide_msgs[0]["pinned_at"].is_i64());
+
+        // 2. Second user registers -> automatically joined into Squad, read-only in #pxcord-guide, cannot create servers!
+        let (t_mem, _) = register(&app, "newcomer").await;
+        let (_, mem_gs) = call(&app, "GET", "/api/guilds", Some(&t_mem), Value::Null).await;
+        assert_eq!(mem_gs.as_array().unwrap().len(), 1);
+        assert_eq!(mem_gs[0]["id"], gid);
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{guide_ch}/messages"), Some(&t_mem), json!({"content": "spam"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "RogueServer"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Drag & Sort: reorder categories
+        let cat_ids: Vec<String> = cat_arr.iter().rev().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid}/categories/reorder"), Some(&t_mem), json!({"ids": cat_ids})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (st, _) = call(&app, "PUT", &format!("/api/guilds/{gid}/categories/reorder"), Some(&t_owner), json!({"ids": cat_ids})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, cats2) = call(&app, "GET", &format!("/api/guilds/{gid}/categories"), Some(&t_owner), Value::Null).await;
+        assert_eq!(cats2[0]["id"], cat_ids[0]);
+        assert_eq!(cats2[2]["id"], cat_ids[2]);
+
+        // 4. Drag & Sort: reorder channels and move a channel across categories
+        let c_general = chan_arr.iter().find(|c| c["name"] == "general").unwrap()["id"].as_str().unwrap().to_string();
+        let c_offtopic = chan_arr.iter().find(|c| c["name"] == "off-topic").unwrap()["id"].as_str().unwrap().to_string();
+        let target_cat = cat_ids[0].clone();
+        let (st, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/channels/reorder"),
+            Some(&t_owner),
+            json!({
+                "items": [
+                    { "id": c_offtopic, "category_id": target_cat, "position": 0 },
+                    { "id": c_general, "category_id": target_cat, "position": 1 }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, chans2) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&t_owner), Value::Null).await;
+        let off_after = chans2.as_array().unwrap().iter().find(|c| c["id"] == c_offtopic).unwrap();
+        assert_eq!(off_after["category_id"], target_cat);
+        assert_eq!(off_after["position"], 0);
+
+        // 5. Drag & Sort: reorder custom roles
+        let (_, roles_before) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&t_owner), Value::Null).await;
+        let custom_ids: Vec<String> = roles_before
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| !r["is_default"].as_bool().unwrap())
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(custom_ids.len(), 5);
+        let mut flipped = custom_ids.clone();
+        flipped.swap(1, 2); // swap Moderator & VIP
+        let (st, roles_after) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/roles/reorder"),
+            Some(&t_owner),
+            json!({ "ids": flipped }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{roles_after}");
+        let custom_after: Vec<String> = roles_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| !r["is_default"].as_bool().unwrap())
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(custom_after, flipped);
+    }
+
+    #[tokio::test]
+    async fn node_info_discovery_and_admin_update() {
+        let state = test_state().await;
+        let app = router(state);
+
+        // Public discovery requires no auth and exposes capabilities + persistent node_id.
+        let (st, info1) = call(&app, "GET", "/api/node/info", None, Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{info1}");
+        let node_id = info1["node_id"].as_str().unwrap().to_string();
+        assert!(!node_id.is_empty());
+        let caps: Vec<&str> = info1["capabilities"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(caps.contains(&"multi-node-v1"));
+        assert!(caps.contains(&"key-auth-v1"));
+        assert!(caps.contains(&"pq-e2ee-v1"));
+        assert!(caps.contains(&"voice-sframe-256"));
+
+        // First registered user becomes instance owner; second user is regular member.
+        let (t_admin, _) = register(&app, "node_admin").await;
+        let (t_user, _) = register(&app, "node_member").await;
+
+        let (st, _) = call(
+            &app,
+            "PATCH",
+            "/api/node/info",
+            Some(&t_user),
+            json!({ "name": "Hijacked", "region": "Mars", "country_code": "XX" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, updated) = call(
+            &app,
+            "PATCH",
+            "/api/node/info",
+            Some(&t_admin),
+            json!({ "name": "Tehran Private Node", "region": "Tehran, IR", "country_code": "ir" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{updated}");
+        assert_eq!(updated["node_id"], node_id);
+        assert_eq!(updated["name"], "Tehran Private Node");
+        assert_eq!(updated["region"], "Tehran, IR");
+        assert_eq!(updated["country_code"], "IR");
+    }
+
+    #[tokio::test]
+    async fn unified_key_auth_challenge_verify_link_and_vault() {
+        use pxcord_crypto::{
+            auth_challenge_message, decrypt_recovery_vault, ed25519_sign, encrypt_recovery_vault,
+            generate_identity_keypair,
+        };
+
+        let state = test_state().await;
+        let app = router(state);
+        let kp = generate_identity_keypair().unwrap();
+
+        let denied = call(&app, "POST", "/api/auth/key/challenge", None,
+            json!({"identity_pubkey": kp.public_b64, "host":"https://unconfigured.invalid"})).await;
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+        // 1. Challenge -> wrong host signature fails (anti-phishing domain binding)
+        let (st, ch1) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp.public_b64, "host": "https://iran.pxcord.local" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ch1}");
+        let wrong_msg = auth_challenge_message(
+            ch1["node_id"].as_str().unwrap(),
+            "evil.attacker.com",
+            ch1["nonce"].as_str().unwrap(),
+            ch1["expires_at"].as_i64().unwrap(),
+        );
+        let wrong_sig = ed25519_sign(&kp.secret_b64, wrong_msg.as_bytes()).unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp.public_b64,
+                "nonce": ch1["nonce"],
+                "signature": wrong_sig,
+                "preferred_username": "matin_key"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 2. Fresh challenge -> valid signature creates account and logs in
+        let (st, ch2) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp.public_b64, "host": "https://iran.pxcord.local" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let msg2 = auth_challenge_message(
+            ch2["node_id"].as_str().unwrap(),
+            ch2["host"].as_str().unwrap(),
+            ch2["nonce"].as_str().unwrap(),
+            ch2["expires_at"].as_i64().unwrap(),
+        );
+        let sig2 = ed25519_sign(&kp.secret_b64, msg2.as_bytes()).unwrap();
+        let (st, auth1) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp.public_b64,
+                "nonce": ch2["nonce"],
+                "signature": sig2,
+                "preferred_username": "matin_key"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{auth1}");
+        assert_eq!(auth1["created"], true);
+        assert_eq!(auth1["user"]["username"], "matin_key");
+        assert_eq!(auth1["user"]["identity_pubkey"], kp.public_b64);
+        let uid1 = auth1["user"]["id"].as_str().unwrap().to_string();
+        let tok1 = auth1["token"].as_str().unwrap().to_string();
+
+        // Replaying the consumed nonce is rejected.
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp.public_b64,
+                "nonce": ch2["nonce"],
+                "signature": sig2,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 3. Close registrations -> brand-new key is blocked (403), existing key still logs in!
+        let (st, _) = call(
+            &app,
+            "PUT",
+            "/api/instance/policy",
+            Some(&tok1),
+            json!({ "registration_mode": "closed" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let kp_new = generate_identity_keypair().unwrap();
+        let (_, ch_new) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp_new.public_b64, "host": "https://iran.pxcord.local" }),
+        )
+        .await;
+        let msg_new = auth_challenge_message(
+            ch_new["node_id"].as_str().unwrap(),
+            ch_new["host"].as_str().unwrap(),
+            ch_new["nonce"].as_str().unwrap(),
+            ch_new["expires_at"].as_i64().unwrap(),
+        );
+        let sig_new = ed25519_sign(&kp_new.secret_b64, msg_new.as_bytes()).unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp_new.public_b64,
+                "nonce": ch_new["nonce"],
+                "signature": sig_new,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Existing identity still logs in cleanly when registrations are closed.
+        let (_, ch3) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp.public_b64, "host": "https://iran.pxcord.local" }),
+        )
+        .await;
+        let msg3 = auth_challenge_message(
+            ch3["node_id"].as_str().unwrap(),
+            ch3["host"].as_str().unwrap(),
+            ch3["nonce"].as_str().unwrap(),
+            ch3["expires_at"].as_i64().unwrap(),
+        );
+        let sig3 = ed25519_sign(&kp.secret_b64, msg3.as_bytes()).unwrap();
+        let (st, auth2) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp.public_b64,
+                "nonce": ch3["nonce"],
+                "signature": sig3,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(auth2["created"], false);
+        assert_eq!(auth2["user"]["id"], uid1);
+
+        // 4. Re-open registrations -> link a Master Identity to a legacy password user.
+        assert_eq!(
+            call(&app, "PUT", "/api/instance/policy", Some(&tok1), json!({ "registration_mode": "open" }))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (pw_tok, pw_uid) = register(&app, "legacy_pw_user").await;
+        let kp_link = generate_identity_keypair().unwrap();
+        let (_, ch_l) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp_link.public_b64, "host": "https://iran.pxcord.local" }),
+        )
+        .await;
+        let msg_l = auth_challenge_message(
+            ch_l["node_id"].as_str().unwrap(),
+            &format!("{}\nlink:{pw_uid}", ch_l["host"].as_str().unwrap()),
+            ch_l["nonce"].as_str().unwrap(),
+            ch_l["expires_at"].as_i64().unwrap(),
+        );
+        let sig_l = ed25519_sign(&kp_link.secret_b64, msg_l.as_bytes()).unwrap();
+        let (st, linked) = call(
+            &app,
+            "POST",
+            "/api/auth/key/link",
+            Some(&pw_tok),
+            json!({
+                "identity_pubkey": kp_link.public_b64,
+                "nonce": ch_l["nonce"],
+                "signature": sig_l,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{linked}");
+        assert_eq!(linked["linked"], true);
+
+        // 5. Zero-Knowledge Argon2id + AES-256-GCM Recovery Vault roundtrip.
+        let secret_payload = format!(r#"{{"uid":"{pw_uid}","sk":"{}"}}"#, kp_link.secret_b64);
+        let vault = encrypt_recovery_vault("recovery-passphrase-2026", secret_payload.as_bytes()).unwrap();
+        let kdf_params = serde_json::to_string(&vault).unwrap();
+        let (st, _) = call(
+            &app,
+            "PUT",
+            "/api/me/vault",
+            Some(&pw_tok),
+            json!({ "kdf_params": kdf_params, "encrypted_vault": vault.ciphertext_b64 }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, got) = call(&app, "GET", "/api/me/vault", Some(&pw_tok), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(got["exists"], true);
+        let restored: pxcord_crypto::EncryptedVault =
+            serde_json::from_str(got["kdf_params"].as_str().unwrap()).unwrap();
+        let plain = decrypt_recovery_vault("recovery-passphrase-2026", &restored).unwrap();
+        assert_eq!(String::from_utf8(plain).unwrap(), secret_payload);
+    }
+
+    #[tokio::test]
+    async fn pq_e2ee_server_full_lifecycle_and_ssh_defenses() {
+        use pxcord_crypto::{
+            CIPHERSUITE_ID, auth_challenge_message, commit_header_message, decrypt_group_message,
+            derive_epoch_secret, derive_epoch_verification_code, device_binding_message,
+            ed25519_sign, ed25519_verify, encrypt_group_message, generate_identity_keypair,
+            generate_xwing_keypair, key_package_message, random_bytes, unwrap_epoch_secret,
+            wrap_epoch_secret,
+        };
+
+        let state = test_state().await;
+        let app = router(state);
+
+        // Helper: key-auth login + return (token, user_id, master_kp)
+        async fn key_login(app: &Router, uname: &str) -> (String, String, pxcord_crypto::IdentityKeypair) {
+            let kp = generate_identity_keypair().unwrap();
+            let (_, ch) = call(
+                app,
+                "POST",
+                "/api/auth/key/challenge",
+                None,
+                json!({ "identity_pubkey": kp.public_b64, "host": "https://ir.example" }),
+            )
+            .await;
+            let msg = auth_challenge_message(
+                ch["node_id"].as_str().unwrap(),
+                ch["host"].as_str().unwrap(),
+                ch["nonce"].as_str().unwrap(),
+                ch["expires_at"].as_i64().unwrap(),
+            );
+            let sig = ed25519_sign(&kp.secret_b64, msg.as_bytes()).unwrap();
+            let (st, res) = call(
+                app,
+                "POST",
+                "/api/auth/key/verify",
+                None,
+                json!({
+                    "identity_pubkey": kp.public_b64,
+                    "nonce": ch["nonce"],
+                    "signature": sig,
+                    "preferred_username": uname,
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+            (
+                res["token"].as_str().unwrap().to_string(),
+                res["user"]["id"].as_str().unwrap().to_string(),
+                kp,
+            )
+        }
+
+        let (ta, ida, master_a) = key_login(&app, "pq_alice").await;
+        let (tb, idb, master_b) = key_login(&app, "pq_bob").await;
+
+        let dev_a_sign = generate_identity_keypair().unwrap();
+        let dev_a_xw = generate_xwing_keypair().unwrap();
+        let dev_b_sign = generate_identity_keypair().unwrap();
+        let dev_b_xw = generate_xwing_keypair().unwrap();
+
+        // Forged device binding signature must be rejected (403).
+        let bad_sig = ed25519_sign(&master_b.secret_b64, b"wrong-payload").unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/e2ee/devices",
+            Some(&ta),
+            json!({
+                "device_id": "dev-a1",
+                "label": "Alice Desktop",
+                "sign_pubkey": dev_a_sign.public_b64,
+                "xwing_pubkey": dev_a_xw.public_b64,
+                "identity_sig": bad_sig,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Register valid devices for Alice and Bob.
+        let bind_a = device_binding_message(&ida, "dev-a1", &dev_a_sign.public_b64, &dev_a_xw.public_b64);
+        let sig_a = ed25519_sign(&master_a.secret_b64, bind_a.as_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/e2ee/devices",
+                Some(&ta),
+                json!({
+                    "device_id": "dev-a1",
+                    "label": "Alice Desktop",
+                    "sign_pubkey": dev_a_sign.public_b64,
+                    "xwing_pubkey": dev_a_xw.public_b64,
+                    "identity_sig": sig_a,
+                }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        let bind_b = device_binding_message(&idb, "dev-b1", &dev_b_sign.public_b64, &dev_b_xw.public_b64);
+        let sig_b = ed25519_sign(&master_b.secret_b64, bind_b.as_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/e2ee/devices",
+                Some(&tb),
+                json!({
+                    "device_id": "dev-b1",
+                    "label": "Bob Laptop",
+                    "sign_pubkey": dev_b_sign.public_b64,
+                    "xwing_pubkey": dev_b_xw.public_b64,
+                    "identity_sig": sig_b,
+                }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Upload & claim one-time signed X-Wing KeyPackage for Bob.
+        let otk = generate_xwing_keypair().unwrap();
+        let kp_msg = key_package_message("kp-1", "dev-b1", CIPHERSUITE_ID, &otk.public_b64);
+        let kp_sig = ed25519_sign(&dev_b_sign.secret_b64, kp_msg.as_bytes()).unwrap();
+        let (st, up_kp) = call(
+            &app,
+            "POST",
+            "/api/e2ee/key-packages",
+            Some(&tb),
+            json!({
+                "device_id": "dev-b1",
+                "packages": [{ "id": "kp-1", "xwing_pubkey": otk.public_b64, "signature": kp_sig }]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{up_kp}");
+        assert_eq!(up_kp["uploaded"], 1);
+        let (st, c1) = call(&app, "POST", "/api/e2ee/key-packages/claim", Some(&ta), json!({"device_id": "dev-b1"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(c1["one_time"], true);
+        assert_eq!(c1["xwing_pubkey"], otk.public_b64);
+        let (st, c2) = call(&app, "POST", "/api/e2ee/key-packages/claim", Some(&ta), json!({"device_id": "dev-b1"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(c2["one_time"], false);
+        assert_eq!(c2["xwing_pubkey"], dev_b_xw.public_b64);
+
+        // Alice creates an encrypted guild (permanent PQ-E2EE, admin_approve mode).
+        let (st, g) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&ta),
+            json!({ "name": "Iran Secret Ops", "is_encrypted": true, "e2ee_admission_mode": "admin_approve" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{g}");
+        assert_eq!(g["is_encrypted"], true);
+        assert_eq!(g["e2ee_suite"], CIPHERSUITE_ID);
+        assert_eq!(g["e2ee_admission_mode"], "admin_approve");
+        let gid = g["id"].as_str().unwrap().to_string();
+        let invite = g["invite_code"].as_str().unwrap().to_string();
+
+        // Attempting to downgrade is_encrypted via PATCH is ignored / impossible.
+        let (st, g_patched) = call(
+            &app,
+            "PATCH",
+            &format!("/api/guilds/{gid}"),
+            Some(&ta),
+            json!({ "name": "Iran Secret Ops v2", "is_encrypted": false }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(g_patched["is_encrypted"], true);
+
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let general = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // SSH / Plaintext Defense 1: plaintext message in encrypted guild is REJECTED (400).
+        let (st, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{general}/messages"),
+            Some(&ta),
+            json!({ "content": "leaked plaintext" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // SSH / Plaintext Defense 2: server-side LIKE search (?q=) is DISABLED (400).
+        let (st, _) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{general}/messages?q=secret"),
+            Some(&ta),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // SSH / Plaintext Defense 3: attachment upload scrubs filename/mime to blob.enc / octet-stream.
+        let boundary = "----pqtest";
+        let up_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\nchannel\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"scope_id\"\r\n\r\n{general}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"passport_secret.pdf\"\r\nContent-Type: application/pdf\r\n\r\nCIPHERTEXT_BYTES\r\n\
+             --{boundary}--\r\n"
+        );
+        let up_req = Request::builder()
+            .method("POST")
+            .uri("/api/uploads")
+            .header("authorization", format!("Bearer {ta}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(up_body))
+            .unwrap();
+        let up_res = app.clone().oneshot(up_req).await.unwrap();
+        assert_eq!(up_res.status(), StatusCode::OK);
+        let up_json: Value = serde_json::from_slice(&up_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(up_json["filename"], "blob.enc");
+        assert_eq!(up_json["mime"], "application/octet-stream");
+
+        // Alice commits Epoch 1 (only Alice's device).
+        use crate::e2ee::digest;
+        let signed = |env: &pxcord_crypto::EncryptedEnvelope, group: &str| {
+            let bytes = json!(["pxcord-message-v1", group, ida, env.e, env.d, env.c, env.salt, env.n, env.ct]).to_string();
+            let mut out = json!(env);
+            out["sig"] = json!(ed25519_sign(&dev_a_sign.secret_b64, bytes.as_bytes()).unwrap());
+            out.to_string()
+        };
+        let ent1 = random_bytes::<32>().unwrap();
+        let r1_json = json!([{"device_id":"dev-a1","user_id":ida,"sign_pubkey":dev_a_sign.public_b64,"identity_pubkey":master_a.public_b64,"xwing_pubkey":dev_a_xw.public_b64,"identity_sig":sig_a}]).to_string();
+        let r1_hash = &digest(&r1_json);
+        let e1_secret = derive_epoch_secret(None, &ent1, &general, 1, r1_hash, "").unwrap();
+        let (w1_a_ct, w1_a_wrap) = wrap_epoch_secret(&general, 1, "dev-a1", &dev_a_xw.public_b64, &e1_secret).unwrap();
+        let wh1 = &digest(&format!("dev-a1::{}", digest(&format!("{w1_a_ct}:{w1_a_wrap}"))));
+        let hdr1 = commit_header_message(&general, 1, "", r1_hash, wh1, &ida, "dev-a1");
+        let csig1 = ed25519_sign(&dev_a_sign.secret_b64, hdr1.as_bytes()).unwrap();
+
+        // Forged commit signature rejected (403).
+        let (st, _) = call(
+            &app,
+            "POST",
+            &format!("/api/e2ee/groups/{general}/commit"),
+            Some(&ta),
+            json!({
+                "guild_id": gid, "scope": "text", "epoch": 1, "prev_epoch_hash": "",
+                "roster_json": r1_json, "roster_hash": r1_hash, "wraps_hash": wh1,
+                "committer_device_id": "dev-a1", "signature": bad_sig,
+                "wraps": [{ "target_device_id": "dev-a1", "xwing_ct": w1_a_ct, "wrapped_secret": w1_a_wrap }]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Valid Epoch 1 commit succeeds, duplicate Epoch 1 fails with 409 Conflict.
+        let commit1_body = json!({
+            "guild_id": gid, "scope": "text", "epoch": 1, "prev_epoch_hash": "",
+            "roster_json": r1_json, "roster_hash": r1_hash, "wraps_hash": wh1,
+            "committer_device_id": "dev-a1", "signature": csig1,
+            "wraps": [{ "target_device_id": "dev-a1", "xwing_ct": w1_a_ct, "wrapped_secret": w1_a_wrap }]
+        });
+        assert_eq!(
+            call(&app, "POST", &format!("/api/e2ee/groups/{general}/commit"), Some(&ta), commit1_body.clone()).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/e2ee/groups/{general}/commit"), Some(&ta), commit1_body).await.0,
+            StatusCode::CONFLICT
+        );
+
+        // Alice sends an Epoch 1 encrypted message (Bob won't be able to read it -> Forward Secrecy).
+        let env1 = encrypt_group_message(&e1_secret, &general, 1, "dev-a1", 1, br#"{"v":1,"text":"epoch1-secret"}"#).unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{general}/messages"),
+            Some(&ta),
+            json!({
+                "content": signed(&env1, &general),
+                "encryption_version": 1,
+                "e2ee_epoch": 1,
+                "sender_device_id": "dev-a1",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Bob joins guild & requests Zero-Trust key admission -> pending, cannot self-approve!
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tb), json!({ "code": invite })).await.0, StatusCode::OK);
+        let (st, adm_req) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/e2ee/admission"),
+            Some(&tb),
+            json!({ "device_id": "dev-b1" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{adm_req}");
+        assert_eq!(adm_req["status"], "pending");
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{gid}/e2ee/admissions/dev-b1"), Some(&tb), json!({"approve": true}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Alice approves Bob and commits Epoch 2 wrapping keys with X-Wing for both Alice & Bob!
+        let (_, directory) = call(&app, "GET", &format!("/api/guilds/{gid}/e2ee/devices"), Some(&ta), Value::Null).await;
+        let nonce = directory.as_array().unwrap().iter().find(|r| r["device_id"] == "dev-b1").unwrap()["ticket_id"].as_str().unwrap();
+        let admission = format!("pxcord-admit-v1\n{gid}\n{nonce}\n{idb}\ndev-b1\n{}\n{sig_b}", master_b.public_b64);
+        let proof = ed25519_sign(&master_a.secret_b64, admission.as_bytes()).unwrap();
+        let (st, adm_ok) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/e2ee/admissions/dev-b1"),
+            Some(&ta),
+            json!({ "approve": true, "proof": proof }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{adm_ok}");
+        assert_eq!(adm_ok["status"], "admitted");
+
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&ta),
+            json!({"content": signed(&env1,&general), "encryption_version":1,"sender_device_id":"dev-a1","e2ee_epoch":1})).await.0,
+            StatusCode::CONFLICT);
+        let prev = &digest(&csig1);
+        let ent2 = random_bytes::<32>().unwrap();
+        let r2_json = json!([
+            {"device_id":"dev-a1","user_id":ida,"sign_pubkey":dev_a_sign.public_b64,"identity_pubkey":master_a.public_b64,"xwing_pubkey":dev_a_xw.public_b64,"identity_sig":sig_a},
+            {"device_id":"dev-b1","user_id":idb,"sign_pubkey":dev_b_sign.public_b64,"identity_pubkey":master_b.public_b64,"xwing_pubkey":dev_b_xw.public_b64,"identity_sig":sig_b}
+        ]).to_string();
+        let r2_hash = &digest(&r2_json);
+        let e2_secret = derive_epoch_secret(Some(&e1_secret), &ent2, &general, 2, r2_hash, prev).unwrap();
+        let (w2_a_ct, w2_a_wrap) = wrap_epoch_secret(&general, 2, "dev-a1", &dev_a_xw.public_b64, &e2_secret).unwrap();
+        let (w2_b_ct, w2_b_wrap) = wrap_epoch_secret(&general, 2, "dev-b1", &dev_b_xw.public_b64, &e2_secret).unwrap();
+        let wh2 = &digest(&format!("dev-a1::{}\ndev-b1::{}", digest(&format!("{w2_a_ct}:{w2_a_wrap}")),digest(&format!("{w2_b_ct}:{w2_b_wrap}"))));
+        let hdr2 = commit_header_message(&general, 2, prev, r2_hash, wh2, &ida, "dev-a1");
+        let csig2 = ed25519_sign(&dev_a_sign.secret_b64, hdr2.as_bytes()).unwrap();
+        let (st, c2_res) = call(
+            &app,
+            "POST",
+            &format!("/api/e2ee/groups/{general}/commit"),
+            Some(&ta),
+            json!({
+                "guild_id": gid, "scope": "text", "epoch": 2, "prev_epoch_hash": prev,
+                "roster_json": r2_json, "roster_hash": r2_hash, "wraps_hash": wh2,
+                "committer_device_id": "dev-a1", "signature": csig2,
+                "wraps": [
+                    { "target_device_id": "dev-a1", "xwing_ct": w2_a_ct, "wrapped_secret": w2_a_wrap },
+                    { "target_device_id": "dev-b1", "xwing_ct": w2_b_ct, "wrapped_secret": w2_b_wrap }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{c2_res}");
+
+        // Alice sends Epoch 2 encrypted message, pins it, opens encrypted thread & replies.
+        let env2 = encrypt_group_message(&e2_secret, &general, 2, "dev-a1", 1, r#"{"v":1,"text":"سلام از سرور ایران!"}"#.as_bytes()).unwrap();
+        let (st, m2) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{general}/messages"),
+            Some(&ta),
+            json!({
+                "content": signed(&env2, &general),
+                "encryption_version": 1,
+                "e2ee_epoch": 2,
+                "sender_device_id": "dev-a1",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{m2}");
+        let m2_id = m2["id"].as_str().unwrap().to_string();
+
+        assert_eq!(call(&app, "PUT", &format!("/api/channels/{general}/pins/{m2_id}"), Some(&ta), Value::Null).await.0, StatusCode::OK);
+        let (st, thread) = call(&app, "POST", &format!("/api/channels/{general}/messages/{m2_id}/thread"), Some(&ta), json!({})).await;
+        assert_eq!(st, StatusCode::OK, "{thread}");
+        assert_eq!(thread["name"], "Encrypted Thread");
+        let tid = thread["id"].as_str().unwrap().to_string();
+
+        // Plaintext thread reply in encrypted guild is REJECTED (400).
+        assert_eq!(
+            call(&app, "POST", &format!("/api/threads/{tid}/messages"), Some(&ta), json!({"content": "oops plain"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let env_t = encrypt_group_message(&e2_secret, &general, 2, "dev-a1", 2, br#"{"v":1,"text":"encrypted thread reply"}"#).unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/threads/{tid}/messages"),
+                Some(&ta),
+                json!({
+                    "content": signed(&env_t, &general),
+                    "encryption_version": 1,
+                    "e2ee_epoch": 2,
+                    "sender_device_id": "dev-a1",
+                }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Bob syncs group state: Epoch 1 has NO wrap for Bob (Forward Secrecy); Epoch 2 unwraps & decrypts!
+        let (st, gst) = call(
+            &app,
+            "GET",
+            &format!("/api/e2ee/groups/{general}/state?device_id=dev-b1&since_epoch=0"),
+            Some(&tb),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{gst}");
+        let commits = gst["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 2);
+        assert!(commits[0]["xwing_ct"].is_null(), "Bob must NOT receive Epoch 1 wrap");
+        let c2 = &commits[1];
+        let verify_hdr = commit_header_message(
+            &general,
+            c2["epoch"].as_u64().unwrap(),
+            c2["prev_epoch_hash"].as_str().unwrap(),
+            c2["roster_hash"].as_str().unwrap(),
+            c2["wraps_hash"].as_str().unwrap(),
+            c2["committer_user_id"].as_str().unwrap(),
+            c2["committer_device_id"].as_str().unwrap(),
+        );
+        ed25519_verify(&dev_a_sign.public_b64, verify_hdr.as_bytes(), c2["signature"].as_str().unwrap()).unwrap();
+
+        let bob_secret = unwrap_epoch_secret(
+            &general,
+            2,
+            "dev-b1",
+            &dev_b_xw.seed_b64,
+            c2["xwing_ct"].as_str().unwrap(),
+            c2["wrapped_secret"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(*bob_secret, *e2_secret);
+        assert_eq!(
+            derive_epoch_verification_code(&bob_secret, &general, 2, r2_hash).unwrap(),
+            derive_epoch_verification_code(&e2_secret, &general, 2, r2_hash).unwrap(),
+        );
+
+        // Bob decrypts channel message, pinned message, and thread reply!
+        let (_, hist) = call(&app, "GET", &format!("/api/channels/{general}/messages"), Some(&tb), Value::Null).await;
+        let wire_m2: pxcord_crypto::EncryptedEnvelope = serde_json::from_str(hist[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(decrypt_group_message(&bob_secret, &general, &wire_m2).unwrap()).unwrap(),
+            r#"{"v":1,"text":"سلام از سرور ایران!"}"#
+        );
+
+        let (_, pins) = call(&app, "GET", &format!("/api/channels/{general}/pins"), Some(&tb), Value::Null).await;
+        assert_eq!(pins[0]["encryption_version"], 1);
+        let wire_pin: pxcord_crypto::EncryptedEnvelope = serde_json::from_str(pins[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(decrypt_group_message(&bob_secret, &general, &wire_pin).unwrap()).unwrap(),
+            r#"{"v":1,"text":"سلام از سرور ایران!"}"#
+        );
+
+        let (_, tmsgs) = call(&app, "GET", &format!("/api/threads/{tid}/messages"), Some(&tb), Value::Null).await;
+        assert_eq!(tmsgs[0]["encryption_version"], 1);
+        let wire_tm: pxcord_crypto::EncryptedEnvelope = serde_json::from_str(tmsgs[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(decrypt_group_message(&bob_secret, &general, &wire_tm).unwrap()).unwrap(),
+            r#"{"v":1,"text":"encrypted thread reply"}"#
+        );
+
+        // Optional PQ-E2EE 1-on-1 DM between friends!
+        assert_eq!(call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "pq_bob"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await.0, StatusCode::OK);
+        let dm_gid = if ida < idb { format!("dm:{ida}:{idb}") } else { format!("dm:{idb}:{ida}") };
+        let dm_secret = derive_epoch_secret(None, &random_bytes::<32>().unwrap(), &dm_gid, 1, "dm-r1", "").unwrap();
+        let (dca, dwa) = wrap_epoch_secret(&dm_gid, 1, "dev-a1", &dev_a_xw.public_b64, &dm_secret).unwrap();
+        let (dcb, dwb) = wrap_epoch_secret(&dm_gid, 1, "dev-b1", &dev_b_xw.public_b64, &dm_secret).unwrap();
+        let dwh = digest(&format!("dev-a1::{}\ndev-b1::{}", digest(&format!("{dca}:{dwa}")), digest(&format!("{dcb}:{dwb}"))));
+        let dh = commit_header_message(&dm_gid, 1, "", r2_hash, &dwh, &ida, "dev-a1");
+        let ds = ed25519_sign(&dev_a_sign.secret_b64, dh.as_bytes()).unwrap();
+        assert_eq!(call(&app,"POST",&format!("/api/e2ee/groups/{dm_gid}/commit"),Some(&ta),json!({
+            "scope":"dm","epoch":1,"roster_json":r2_json,"roster_hash":r2_hash,"wraps_hash":dwh,
+            "committer_device_id":"dev-a1","signature":ds,"wraps":[
+                {"target_device_id":"dev-a1","xwing_ct":dca,"wrapped_secret":dwa},
+                {"target_device_id":"dev-b1","xwing_ct":dcb,"wrapped_secret":dwb}]
+        })).await.0, StatusCode::OK);
+        let dm_env = encrypt_group_message(&dm_secret, &dm_gid, 1, "dev-a1", 1, br#"{"v":1,"text":"private pq dm"}"#).unwrap();
+        let (st, dm_out) = call(
+            &app,
+            "POST",
+            &format!("/api/dms/{idb}/messages"),
+            Some(&ta),
+            json!({
+                "content": signed(&dm_env, &dm_gid),
+                "encryption_version": 1,
+                "e2ee_epoch": 1,
+                "sender_device_id": "dev-a1",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{dm_out}");
+        assert_eq!(dm_out["encryption_version"], 1);
+        // Server LIKE search excludes encrypted DMs (0 hits even when querying JSON token "XWING").
+        let (_, dm_hits) = call(&app, "GET", &format!("/api/dms/{idb}/messages?q=XWING"), Some(&ta), Value::Null).await;
+        assert_eq!(dm_hits.as_array().unwrap().len(), 0);
+
+        // Device revocation succeeds and blocks re-registering the revoked device_id.
+        assert_eq!(call(&app, "DELETE", "/api/e2ee/devices/dev-b1", Some(&tb), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/e2ee/devices",
+                Some(&tb),
+                json!({
+                    "device_id": "dev-b1",
+                    "label": "Bob Laptop",
+                    "sign_pubkey": dev_b_sign.public_b64,
+                    "xwing_pubkey": dev_b_xw.public_b64,
+                    "identity_sig": sig_b,
+                }),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_multipart_raw(
+        app: &Router,
+        token: &str,
+        scope: &str,
+        scope_id: &str,
+        filename: &str,
+        content_type: &str,
+        spoiler: bool,
+        file_bytes: &[u8],
+    ) -> (StatusCode, Value) {
+        let boundary = "----pxcordmediatest9988";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\n{scope}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"scope_id\"\r\n\r\n{scope_id}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"spoiler\"\r\n\r\n{spoiler}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/uploads")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(body))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn autumn_media_pipeline_dedup_exif_range_multi_attachment_and_reaper() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (ta, _) = register(&app, "media_alice").await;
+        let (tb, _) = register(&app, "media_bob").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name": "MediaLab"})).await;
+        let gid = g["id"].as_str().unwrap();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // 1. Decompression bomb (12000x12000 PNG IHDR = 144 MP > 40 MP cap) is rejected with 400.
+        let mut bomb_png = Vec::new();
+        bomb_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb_png.extend_from_slice(&13u32.to_be_bytes());
+        bomb_png.extend_from_slice(b"IHDR");
+        bomb_png.extend_from_slice(&12_000u32.to_be_bytes());
+        bomb_png.extend_from_slice(&12_000u32.to_be_bytes());
+        bomb_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let (st_bomb, _) = upload_multipart_raw(&app, &ta, "channel", &text, "bomb.png", "image/png", false, &bomb_png).await;
+        assert_eq!(st_bomb, StatusCode::BAD_REQUEST);
+
+        // 2. JPEG with EXIF Orientation=6 (90° CW) on a 20x10 image -> rotated to 10x20, EXIF stripped, ThumbHash generated!
+        let raw_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(20, 10, image::Rgb([220, 80, 40])));
+        let mut raw_jpeg = Vec::new();
+        raw_img.write_to(&mut std::io::Cursor::new(&mut raw_jpeg), image::ImageFormat::Jpeg).unwrap();
+        let mut exif_payload = Vec::new();
+        exif_payload.extend_from_slice(b"Exif\0\0");
+        exif_payload.extend_from_slice(b"II*\0\x08\0\0\0"); // Little-endian TIFF header
+        exif_payload.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD0 entry
+        exif_payload.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]); // Orientation = 6
+        exif_payload.extend_from_slice(&0u32.to_le_bytes());
+        let app1_len = (exif_payload.len() + 2) as u16;
+        let mut jpeg_with_exif = Vec::new();
+        jpeg_with_exif.extend_from_slice(&raw_jpeg[..2]); // SOI 0xFF 0xD8
+        jpeg_with_exif.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg_with_exif.extend_from_slice(&app1_len.to_be_bytes());
+        jpeg_with_exif.extend_from_slice(&exif_payload);
+        jpeg_with_exif.extend_from_slice(&raw_jpeg[2..]);
+
+        let (st_j1, up_j1) = upload_multipart_raw(&app, &ta, "channel", &text, "photo.jpg", "application/octet-stream", true, &jpeg_with_exif).await;
+        assert_eq!(st_j1, StatusCode::OK, "{up_j1}");
+        assert_eq!(up_j1["mime"], "image/jpeg"); // magic-byte detected despite octet-stream header!
+        assert_eq!(up_j1["width"], 10);
+        assert_eq!(up_j1["height"], 20);
+        assert_eq!(up_j1["spoiler"], true);
+        assert!(up_j1["thumbhash_b64"].as_str().unwrap().len() >= 20);
+        let j1_id = up_j1["id"].as_str().unwrap().to_string();
+
+        // 3. Second user uploading the identical file deduplicates in file_hashes (still 1 row in file_hashes!).
+        let (st_j2, up_j2) = upload_multipart_raw(&app, &tb, "channel", &text, "copy.jpg", "image/jpeg", false, &jpeg_with_exif).await;
+        assert_eq!(st_j2, StatusCode::OK);
+        let j2_id = up_j2["id"].as_str().unwrap().to_string();
+        let hash_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_hashes").fetch_one(&state.db).await.unwrap();
+        assert_eq!(hash_count, 1, "identical uploads must share one CAS entry");
+
+        // 4. Plain text file for deterministic HTTP Range (206 Partial Content & 416) + multi-attachment post.
+        let txt_bytes = b"0123456789ABCDEF";
+        let (st_t, up_t) = upload_multipart_raw(&app, &ta, "channel", &text, "notes.txt", "text/plain", false, txt_bytes).await;
+        assert_eq!(st_t, StatusCode::OK);
+        let t_id = up_t["id"].as_str().unwrap().to_string();
+
+        // Orphan upload that is NEVER attached to a message:
+        let (_, up_orphan) = upload_multipart_raw(&app, &ta, "channel", &text, "orphan.bin", "application/octet-stream", false, b"temporary-unattached-data").await;
+        let orphan_id = up_orphan["id"].as_str().unwrap().to_string();
+
+        // Post multi-attachment message with [j1_id, t_id] from Alice, and [j2_id] from Bob.
+        let (st_m1, m1) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{text}/messages"),
+            Some(&ta),
+            json!({ "content": "gallery", "attachment_ids": [j1_id, t_id] }),
+        )
+        .await;
+        assert_eq!(st_m1, StatusCode::OK, "{m1}");
+        assert_eq!(m1["attachments"].as_array().unwrap().len(), 2);
+        assert_eq!(m1["attachment"]["id"], j1_id);
+        let m1_id = m1["id"].as_str().unwrap().to_string();
+
+        let (st_m2, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{text}/messages"),
+            Some(&tb),
+            json!({ "content": "dedup copy", "attachment_ids": [j2_id] }),
+        )
+        .await;
+        assert_eq!(st_m2, StatusCode::OK);
+
+        // Verify downloaded JPEG has EXIF completely stripped!
+        let dl_j1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{j1_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_j1.status(), StatusCode::OK);
+        let dl_j1_bytes = dl_j1.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            exif::Reader::new().read_from_container(&mut std::io::Cursor::new(&dl_j1_bytes)).is_err(),
+            "EXIF container must be stripped from stored JPEG"
+        );
+
+        // 5. Verify RFC 9110 Range requests (206 Partial Content: bounded, suffix, open, and 416 unsatisfiable).
+        let range_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{t_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .header("range", "bytes=4-9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range_res.headers().get("content-range").unwrap(), "bytes 4-9/16");
+        let slice_bytes = range_res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&slice_bytes[..], b"456789");
+
+        let suffix_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{t_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .header("range", "bytes=-4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(suffix_res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&suffix_res.into_body().collect().await.unwrap().to_bytes()[..], b"CDEF");
+
+        let bad_range = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{t_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .header("range", "bytes=50-60")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 6. Deleting Alice's message deletes j1_id & t_id, but keeps shared CAS file alive for Bob's j2_id!
+        assert_eq!(call(&app, "DELETE", &format!("/api/channels/{text}/messages/{m1_id}"), Some(&ta), Value::Null).await.0, StatusCode::OK);
+        let dl_j2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{j2_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_j2.status(), StatusCode::OK, "deduplicated CAS file must survive while Bob's attachment still references it");
+
+        // 7. Orphan reaper deletes unattached orphan_id without touching Bob's attached j2_id!
+        let reaped = uploads::reap_orphan_uploads_older_than(&state, -10).await;
+        assert_eq!(reaped, 1);
+        let dl_orphan = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{orphan_id}"))
+                    .header("authorization", format!("Bearer {ta}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_orphan.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn gateway_backpressure_private_channel_visibility_msgpack_and_nearby() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+
+        // 1. Bounded Hub backpressure: droppable events shed cleanly; critical overflow evicts stalled sink.
+        let mut slow_rx = hub.register_with_capacity("slow_user", 2).await;
+        hub.send("slow_user", "message", json!({"n": 1})).await;
+        hub.send("slow_user", "message", json!({"n": 2})).await;
+        // Buffer (cap=2) is now full. Ephemeral "typing" must be dropped WITHOUT evicting the socket:
+        hub.send("slow_user", "typing", json!({"scope": "channel"})).await;
+        assert!(hub.is_connected("slow_user").await);
+        // Critical "message" #3 overflows stalled socket -> evicts sink cleanly:
+        hub.send("slow_user", "message", json!({"n": 3})).await;
+        assert!(!hub.is_connected("slow_user").await);
+        // Buffered #1 and #2 were still delivered before channel closed:
+        assert!(slow_rx.recv().await.is_some());
+        assert!(slow_rx.recv().await.is_some());
+        assert!(slow_rx.recv().await.is_none());
+
+        // 2. Private channel event isolation + Dynamic Channel Visibility Diffing + MsgPack fanout!
+        let (t_owner, id_owner) = register(&app, "gw_owner").await;
+        let (t_bob, id_bob) = register(&app, "gw_bob").await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "Fortress"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&t_bob), json!({"code": g["invite_code"]})).await;
+
+        let (_, roles_list) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&t_owner), Value::Null).await;
+        let everyone_rid = roles_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["is_default"] == true)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (_, secret_ch) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&t_owner),
+            json!({"name": "ops-vault", "kind": "text"}),
+        )
+        .await;
+        let secret_cid = secret_ch["id"].as_str().unwrap().to_string();
+
+        // Register JSON socket for Bob and binary MsgPack socket for Owner!
+        let mut bob_ws = hub.register(&id_bob).await;
+        let (mut owner_mp_ws, _) = hub.register_msgpack_with_status(&id_owner).await;
+
+        // Deny VIEW_CHANNEL (1 << 14 = 16384) to @everyone on #ops-vault -> Bob immediately gets `guild.channel_deleted`!
+        let (st_ov, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/channels/{secret_cid}/overrides/{everyone_rid}"),
+            Some(&t_owner),
+            json!({ "allow_perms": 0, "deny_perms": roles::PERM_VIEW_CHANNEL }),
+        )
+        .await;
+        assert_eq!(st_ov, StatusCode::OK);
+
+        let mut saw_deleted = false;
+        while let Ok(raw) = bob_ws.try_recv() {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if v["t"] == "guild.channel_deleted" && v["d"]["id"] == secret_cid {
+                saw_deleted = true;
+            }
+        }
+        assert!(saw_deleted, "Bob must receive live guild.channel_deleted when VIEW_CHANNEL is revoked");
+
+        // Owner posts, pins, and reacts inside #ops-vault -> Owner receives binary MsgPack frames, Bob receives NOTHING!
+        let (st_pm, secret_msg) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{secret_cid}/messages"),
+            Some(&t_owner),
+            json!({"content": "classified launch code"}),
+        )
+        .await;
+        assert_eq!(st_pm, StatusCode::OK);
+        let secret_mid = secret_msg["id"].as_str().unwrap().to_string();
+        call(&app, "PUT", &format!("/api/channels/{secret_cid}/pins/{secret_mid}"), Some(&t_owner), Value::Null).await;
+        call(&app, "PUT", &format!("/api/channels/{secret_cid}/messages/{secret_mid}/reactions"), Some(&t_owner), json!({"emoji": "🔥"})).await;
+        api::handle_client_msg(&state, &id_owner, 99, &json!({"t": "typing.channel", "d": {"channel_id": secret_cid}}).to_string()).await;
+
+        assert!(bob_ws.try_recv().is_err(), "Unauthorized member must receive zero WebSocket events from private channel");
+
+        // Verify Owner's MsgPack socket received valid binary MessagePack events!
+        let mut saw_mp_msg = false;
+        while let Ok(bin) = owner_mp_ws.try_recv() {
+            let decoded: Value = rmp_serde::from_slice(&bin).unwrap();
+            if decoded["t"] == "message" && decoded["d"]["id"] == secret_mid {
+                saw_mp_msg = true;
+            }
+        }
+        assert!(saw_mp_msg, "MsgPack WebSocket sink must receive binary MessagePack message event");
+
+        // Create an "Ops" role, grant it VIEW_CHANNEL override on #ops-vault, and assign it to Bob -> Bob immediately gets `guild.channel_created`!
+        let (_, ops_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/roles"),
+            Some(&t_owner),
+            json!({"name": "Ops", "color": "#5865f2", "permissions": 0}),
+        )
+        .await;
+        let ops_rid = ops_role["id"].as_str().unwrap().to_string();
+        call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/channels/{secret_cid}/overrides/{ops_rid}"),
+            Some(&t_owner),
+            json!({ "allow_perms": roles::PERM_VIEW_CHANNEL, "deny_perms": 0 }),
+        )
+        .await;
+        while bob_ws.try_recv().is_ok() {}
+
+        let (st_assign, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/members/{id_bob}/roles"),
+            Some(&t_owner),
+            json!({ "role_ids": [ops_rid] }),
+        )
+        .await;
+        assert_eq!(st_assign, StatusCode::OK);
+
+        let mut saw_created = false;
+        while let Ok(raw) = bob_ws.try_recv() {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if v["t"] == "guild.channel_created" && v["d"]["id"] == secret_cid {
+                saw_created = true;
+            }
+        }
+        assert!(saw_created, "Bob must receive live guild.channel_created when granted access via role assignment");
+
+        // 3. `nearby` query slices exact messages around target even when posted in the same Unix second!
+        let mut posted_ids = Vec::new();
+        for idx in 0..9 {
+            let (_, m) = call(
+                &app,
+                "POST",
+                &format!("/api/channels/{secret_cid}/messages"),
+                Some(&t_owner),
+                json!({ "content": format!("item-{idx}") }),
+            )
+            .await;
+            posted_ids.push(m["id"].as_str().unwrap().to_string());
+        }
+        let anchor_id = &posted_ids[4]; // item-4
+        let (st_near, near_slice) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{secret_cid}/messages?nearby={anchor_id}&limit=5"),
+            Some(&t_bob),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_near, StatusCode::OK);
+        let contents: Vec<&str> = near_slice
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(contents, vec!["item-2", "item-3", "item-4", "item-5", "item-6"]);
+    }
+
+    #[tokio::test]
+    async fn unreads_acker_idempotency_and_dfa_mentions() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+
+        let (t_owner, _id_owner) = register(&app, "unr_owner").await;
+        let (t_bob, id_bob) = register(&app, "unr_bob").await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "SyncHub"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&t_bob), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&t_owner), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // 1. DFA mention parser: Bob lacks PERM_MENTION_EVERYONE, so real `@everyone` is 403,
+        //    BUT `@everyone` inside inline code, fenced codeblocks, or `\@everyone` is ALLOWED!
+        let (st_real, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{text}/messages"),
+            Some(&t_bob),
+            json!({"content": "wake up @everyone!"}),
+        )
+        .await;
+        assert_eq!(st_real, StatusCode::FORBIDDEN);
+
+        let (st_code, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{text}/messages"),
+            Some(&t_bob),
+            json!({"content": "Use `@everyone` or ```\n@here\n``` or \\@everyone safely!"}),
+        )
+        .await;
+        assert_eq!(st_code, StatusCode::OK, "codeblock and escaped @everyone must not trigger 403");
+
+        // 2. Idempotency-Key deduplication: two POSTs with the same Idempotency-Key create only ONE message!
+        let send_with_idemp = |key: &str, txt: &str| {
+            let app = app.clone();
+            let token = t_owner.clone();
+            let uri = format!("/api/channels/{text}/messages");
+            let body = json!({"content": txt}).to_string();
+            let key = key.to_string();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("idempotency-key", key)
+                    .body(Body::from(body))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let b = res.into_body().collect().await.unwrap().to_bytes();
+                (st, serde_json::from_slice::<Value>(&b).unwrap())
+            }
+        };
+
+        let (st1, m_first) = send_with_idemp("retry-uuid-001", "Ping @unr_bob once!").await;
+        let (st2, m_retry) = send_with_idemp("retry-uuid-001", "Ping @unr_bob once!").await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(m_first["id"], m_retry["id"], "Idempotent retry must return identical message ID");
+
+        let (_, hist) = call(&app, "GET", &format!("/api/channels/{text}/messages"), Some(&t_bob), Value::Null).await;
+        // Only 2 messages total: Bob's codeblock test + Owner's single deduplicated message!
+        assert_eq!(hist.as_array().unwrap().len(), 2);
+
+        // 3. Cross-device Unreads & Mention tracking + Write-Coalescing Acker!
+        let (st_unr, unr1) = call(&app, "GET", "/api/unreads", Some(&t_bob), Value::Null).await;
+        assert_eq!(st_unr, StatusCode::OK);
+        assert_eq!(unr1["channels"][&text]["mentions"], 1);
+        assert!(unr1["channels"][&text]["unread"].as_i64().unwrap_or(0) >= 1);
+
+        // Two simultaneous devices of Bob listen on WebSocket; acking on device 1 broadcasts `unread.ack` to device 2!
+        let mut bob_dev2 = hub.register(&id_bob).await;
+        let (st_ack, _) = call(&app, "POST", &format!("/api/guilds/{gid}/ack"), Some(&t_bob), json!({})).await;
+        assert_eq!(st_ack, StatusCode::OK);
+
+        let ack_evt: Value = serde_json::from_str(&bob_dev2.recv().await.unwrap()).unwrap();
+        assert_eq!(ack_evt["t"], "unread.ack");
+        assert_eq!(ack_evt["d"]["scope"], "guild");
+
+        let (_, unr2) = call(&app, "GET", "/api/unreads", Some(&t_bob), Value::Null).await;
+        assert!(unr2["channels"].get(&text).is_none(), "acked channel must disappear from unreads snapshot");
+
+        // Force a timestamp tie at the page boundary. An older ack must keep later mentions.
+        let ts = now() + 1;
+        for id in ["cursor-a","cursor-b","cursor-c"] {
+            sqlx::query("INSERT INTO messages(id,channel_id,author_id,content,created_at,mentions_json)
+                VALUES(?,?,?,'mention',?,?)").bind(id).bind(&text).bind(&_id_owner).bind(ts)
+                .bind(json!([id_bob]).to_string()).execute(&state.db).await.unwrap();
+        }
+        let (_,older) = call(&app,"GET",&format!("/api/channels/{text}/messages?before={ts}&before_id=cursor-c&limit=1"),Some(&t_bob),Value::Null).await;
+        assert_eq!(older[0]["id"],"cursor-b");
+        let (_,newer) = call(&app,"GET",&format!("/api/channels/{text}/messages?after={ts}&after_id=cursor-b"),Some(&t_bob),Value::Null).await;
+        assert_eq!(newer[0]["id"],"cursor-c");
+        let ack_url = format!("/api/channels/{text}/ack");
+        assert_eq!(call(&app,"POST",&ack_url,Some(&t_bob),json!({"message_id":"wrong"})).await.0, StatusCode::NOT_FOUND);
+        for id in ["cursor-b","cursor-a"] {
+            assert_eq!(call(&app,"POST",&ack_url,Some(&t_bob),json!({"message_id":id})).await.0, StatusCode::OK);
+        }
+        sqlx::query("CREATE TRIGGER fail_flush BEFORE UPDATE ON read_states BEGIN SELECT RAISE(FAIL, 'test'); END")
+            .execute(&state.db).await.unwrap();
+        assert!(state.acker.flush_to_db(&state.db).await.is_err());
+        sqlx::query("DROP TRIGGER fail_flush").execute(&state.db).await.unwrap();
+        assert_eq!(state.acker.flush_to_db(&state.db).await.unwrap(),1);
+        let (_, snapshot) = call(&app,"GET","/api/unreads",Some(&t_bob),Value::Null).await;
+        assert_eq!(snapshot["channels"][&text]["last_read_message_id"],"cursor-b");
+        assert_eq!(snapshot["channels"][&text]["mentions"],1);
+    }
+
+    #[tokio::test]
+    async fn livekit_voice_ingress_webhook_and_text_in_voice() {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let lk_key = state.config.livekit_api_key.clone();
+        let lk_secret = state.config.livekit_api_secret.clone();
+        let app = router(state.clone());
+
+        let (t_alice, id_alice) = register(&app, "vi_alice").await;
+        let (t_bob, id_bob) = register(&app, "vi_bob").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&t_alice), json!({"name": "VoiceIngressGuild"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&t_bob), json!({"code": g["invite_code"]})).await;
+
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&t_alice), Value::Null).await;
+        let voice_id = chans
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "voice")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. Text-in-Voice: members can post, list, pin, and open threads directly in a `voice` channel!
+        let (st_msg, v_msg) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{voice_id}/messages"),
+            Some(&t_alice),
+            json!({"content": "Dropping stream link in voice chat for @vi_bob!"}),
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK, "Text-in-Voice message failed: {v_msg}");
+        let v_mid = v_msg["id"].as_str().unwrap().to_string();
+
+        let (st_list, v_hist) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{voice_id}/messages"),
+            Some(&t_bob),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert_eq!(v_hist.as_array().unwrap().len(), 1);
+
+        let (st_pin, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/channels/{voice_id}/pins/{v_mid}"),
+            Some(&t_alice),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_pin, StatusCode::OK);
+        let (st_pins, pins) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{voice_id}/pins"),
+            Some(&t_bob),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_pins, StatusCode::OK);
+        assert_eq!(pins.as_array().unwrap().len(), 1);
+
+        let (st_thr, thr) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{voice_id}/messages/{v_mid}/thread"),
+            Some(&t_bob),
+            json!({"name": "Stream Notes"}),
+        )
+        .await;
+        assert_eq!(st_thr, StatusCode::OK, "Text-in-Voice thread failed: {thr}");
+
+        // Helper to sign and send a real LiveKit Webhook payload.
+        let post_lk_webhook = |payload: Value, valid_sig: bool| {
+            let app = app.clone();
+            let key = lk_key.clone();
+            let secret = lk_secret.clone();
+            async move {
+                let body_str = payload.to_string();
+                let mut hasher = Sha256::new();
+                hasher.update(if valid_sig { body_str.as_bytes() } else { b"tampered" });
+                let b64_hash = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+                let jwt = livekit_api::access_token::AccessToken::with_api_key(&key, &secret)
+                    .with_sha256(&b64_hash)
+                    .to_jwt()
+                    .unwrap();
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/api/livekit/webhook")
+                    .header("content-type", "application/webhook+json")
+                    .header("authorization", jwt)
+                    .body(Body::from(body_str))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let b = res.into_body().collect().await.unwrap().to_bytes();
+                (st, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+            }
+        };
+
+        // 2. Forged / tampered signature must be rejected with 401 Unauthorized.
+        let (st_bad, _) = post_lk_webhook(
+            json!({
+                "event": "participant_joined",
+                "id": "evt-bad",
+                "room": { "sid": "RM_1", "name": format!("voice-{voice_id}") },
+                "participant": { "sid": "PA_1", "identity": id_bob }
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::UNAUTHORIZED);
+
+        // 3. Authoritative `participant_joined` & `participant_left` syncs `Hub` voice state!
+        let mut ws_alice = hub.register(&id_alice).await;
+        let mut ws_bob = hub.register(&id_bob).await;
+
+        let (st_join, _) = post_lk_webhook(
+            json!({
+                "event": "participant_joined",
+                "id": "evt-join-1",
+                "room": { "sid": "RM_1", "name": format!("voice-{voice_id}") },
+                "participant": { "sid": "PA_1", "identity": id_bob }
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(st_join, StatusCode::OK);
+        let join_evt: Value = serde_json::from_str(&ws_alice.recv().await.unwrap()).unwrap();
+        assert_eq!(join_evt["t"], "voice.state");
+        assert_eq!(join_evt["d"]["user_id"], id_bob);
+        assert_eq!(join_evt["d"]["joined"], true);
+
+        // 4. Oversized >4K video track (`track_published` 7680x4320 8K) is flagged & notifies publisher!
+        let _ = ws_bob.try_recv(); // drain Bob's own voice.state
+        let (st_trk, trk_res) = post_lk_webhook(
+            json!({
+                "event": "track_published",
+                "id": "evt-trk-8k",
+                "room": { "sid": "RM_1", "name": format!("voice-{voice_id}") },
+                "participant": { "sid": "PA_1", "identity": id_bob },
+                "track": { "sid": "TR_8K", "type": 1, "width": 7680, "height": 4320 }
+            }),
+            true,
+        )
+        .await;
+        // No SFU is configured in this test. Never report a successful mute.
+        assert!(st_trk.is_server_error(), "{trk_res}");
+        assert!(ws_bob.try_recv().is_err());
+
+        // Crash / disconnect in SFU fires `participant_left` -> removes ghost voice state!
+        let (st_left, _) = post_lk_webhook(
+            json!({
+                "event": "participant_left",
+                "id": "evt-left-1",
+                "room": { "sid": "RM_1", "name": format!("voice-{voice_id}") },
+                "participant": { "sid": "PA_1", "identity": id_bob }
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(st_left, StatusCode::OK);
+        let left_evt: Value = serde_json::from_str(&ws_alice.recv().await.unwrap()).unwrap();
+        assert_eq!(left_evt["t"], "voice.state");
+        assert_eq!(left_evt["d"]["user_id"], id_bob);
+        assert_eq!(left_evt["d"]["joined"], false);
+
+        // 5. 1-on-1 DM Call finalized via LiveKit `room_finished` webhook + Call Duration summary DM!
+        call(&app, "POST", "/api/friends", Some(&t_alice), json!({"username": "vi_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{id_alice}/accept"), Some(&t_bob), Value::Null).await;
+        let (st_c, dm_call) = call(
+            &app,
+            "POST",
+            "/api/calls",
+            Some(&t_alice),
+            json!({"peer_id": id_bob, "video": false}),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK);
+        let call_id = dm_call["id"].as_str().unwrap().to_string();
+        call(
+            &app,
+            "POST",
+            &format!("/api/calls/{call_id}/respond"),
+            Some(&t_bob),
+            json!({"accept": true}),
+        )
+        .await;
+
+        let (st_fin, _) = post_lk_webhook(
+            json!({
+                "event": "room_finished",
+                "id": "evt-call-fin",
+                "room": { "sid": "RM_CALL", "name": format!("call-{call_id}") }
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(st_fin, StatusCode::OK);
+
+        let (_, dm_hist) = call(
+            &app,
+            "GET",
+            &format!("/api/dms/{id_bob}/messages"),
+            Some(&t_alice),
+            Value::Null,
+        )
+        .await;
+        let dm_arr = dm_hist.as_array().unwrap();
+        assert!(
+            dm_arr.iter().any(|m| m["content"].as_str().unwrap_or("").contains("Voice call ended")),
+            "expected call summary DM after room_finished webhook, got {dm_arr:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_messages_and_group_dms_lifecycle() {
+        let state = test_state().await;
+        let app = router(state.clone());
+
+        let (t_alice, id_alice) = register(&app, "gdm_alice").await;
+        let (t_bob, id_bob) = register(&app, "gdm_bob").await;
+        let (t_carol, id_carol) = register(&app, "gdm_carol").await;
+        let (t_stranger, id_stranger) = register(&app, "gdm_stranger").await;
+
+        // 1. Saved Messages: Alice can post, edit, react, and list her own Saved Messages!
+        let (st_sav, sav_msg) = call(
+            &app,
+            "POST",
+            "/api/saved-messages",
+            Some(&t_alice),
+            json!({"content": "Euler formula: $$e^{i\\pi} + 1 = 0$$ and ```rust\nfn main() {}\n```"}),
+        )
+        .await;
+        assert_eq!(st_sav, StatusCode::OK, "Saved message post failed: {sav_msg}");
+        let sav_mid = sav_msg["id"].as_str().unwrap().to_string();
+
+        let (st_sav_rx, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/dms/{id_alice}/messages/{sav_mid}/reactions"),
+            Some(&t_alice),
+            json!({"emoji": "🔖"}),
+        )
+        .await;
+        assert_eq!(st_sav_rx, StatusCode::OK);
+
+        let (st_sav_list, sav_hist) = call(&app, "GET", "/api/saved-messages", Some(&t_alice), Value::Null).await;
+        assert_eq!(st_sav_list, StatusCode::OK);
+        assert_eq!(sav_hist.as_array().unwrap().len(), 1);
+        assert_eq!(sav_hist[0]["reactions"][0]["emoji"], "🔖");
+
+        // Saved attachment scope is distinct, but the message and all links are DMs.
+        for aid in ["saved-a", "saved-b"] {
+            sqlx::query("INSERT INTO attachments(id,uploader_id,filename,mime,size,scope,subscope,scope_id,created_at)
+                VALUES(?1,?2,'doc.txt','text/plain',5,'dm','saved',?2,?3)")
+                .bind(aid).bind(&id_alice).bind(now()).execute(&state.db).await.unwrap();
+        }
+        let save = json!({"content":"both","attachment_ids":["saved-a","saved-b"]});
+        let (one, two) = tokio::join!(
+            call(&app,"POST","/api/saved-messages",Some(&t_alice),save.clone()),
+            call(&app,"POST","/api/saved-messages",Some(&t_alice),save.clone())
+        );
+        assert_ne!(one.0.is_success(),two.0.is_success(),"{one:?} {two:?}");
+        let (_, history) = call(&app,"GET","/api/saved-messages",Some(&t_alice),Value::Null).await;
+        assert_eq!(history.as_array().unwrap().len(),2);
+        assert_eq!(history[1]["attachments"].as_array().unwrap().len(),2);
+        let id = history[1]["id"].as_str().unwrap();
+        let uri = format!("/api/dms/{id_alice}/messages/{id}");
+        let (_, edited) = call(&app,"PATCH",&uri,Some(&t_alice),json!({"content":"both edited"})).await;
+        assert_eq!(edited["attachments"].as_array().unwrap().len(),2);
+        assert_eq!(call(&app,"DELETE",&uri,Some(&t_alice),Value::Null).await.0,StatusCode::OK);
+        let count:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE id IN ('saved-a','saved-b')")
+            .fetch_one(&state.db).await.unwrap();
+        assert_eq!(count,0);
+
+        // 2. Group DMs: Non-friends cannot be added to a Group DM.
+        let (st_no_friend, _) = call(
+            &app,
+            "POST",
+            "/api/groups",
+            Some(&t_alice),
+            json!({"name": "Hackers", "member_ids": [id_stranger]}),
+        )
+        .await;
+        assert_eq!(st_no_friend, StatusCode::FORBIDDEN);
+        let _ = t_stranger;
+
+        // Alice becomes friends with Bob & Carol.
+        call(&app, "POST", "/api/friends", Some(&t_alice), json!({"username": "gdm_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{id_alice}/accept"), Some(&t_bob), Value::Null).await;
+        call(&app, "POST", "/api/friends", Some(&t_alice), json!({"username": "gdm_carol"})).await;
+        call(&app, "POST", &format!("/api/friends/{id_alice}/accept"), Some(&t_carol), Value::Null).await;
+
+        let (st_grp, grp) = call(
+            &app,
+            "POST",
+            "/api/groups",
+            Some(&t_alice),
+            json!({"name": "Math & Rust Squad", "member_ids": [id_bob]}),
+        )
+        .await;
+        assert_eq!(st_grp, StatusCode::OK, "Group create failed: {grp}");
+        let grp_id = grp["id"].as_str().unwrap().to_string();
+        assert_eq!(grp["members"].as_array().unwrap().len(), 2);
+
+        // Add Carol dynamically -> system event message + 3 members!
+        let (st_add, grp2) = call(
+            &app,
+            "POST",
+            &format!("/api/groups/{grp_id}/members"),
+            Some(&t_alice),
+            json!({"user_id": id_carol}),
+        )
+        .await;
+        assert_eq!(st_add, StatusCode::OK);
+        assert_eq!(grp2["members"].as_array().unwrap().len(), 3);
+
+        // Post, react, edit, check cross-device unreads, ack, and issue LiveKit group call token!
+        let (st_gm, gm) = call(
+            &app,
+            "POST",
+            &format!("/api/groups/{grp_id}/messages"),
+            Some(&t_bob),
+            json!({"content": "Check out $\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}$"}),
+        )
+        .await;
+        assert_eq!(st_gm, StatusCode::OK);
+        let gmid = gm["id"].as_str().unwrap().to_string();
+
+        let (_, carol_unr) = call(&app, "GET", "/api/unreads", Some(&t_carol), Value::Null).await;
+        assert!(carol_unr["groups"][&grp_id]["unread"].as_i64().unwrap_or(0) >= 1);
+
+        let (st_ack, _) = call(&app, "POST", &format!("/api/groups/{grp_id}/ack"), Some(&t_carol), json!({})).await;
+        assert_eq!(st_ack, StatusCode::OK);
+        let (_, carol_unr2) = call(&app, "GET", "/api/unreads", Some(&t_carol), Value::Null).await;
+        assert!(carol_unr2["groups"].get(&grp_id).is_none());
+
+        let (st_rx, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/groups/{grp_id}/messages/{gmid}/reactions"),
+            Some(&t_carol),
+            json!({"emoji": "🔥"}),
+        )
+        .await;
+        assert_eq!(st_rx, StatusCode::OK);
+
+        let (st_tok, call_tok) = call(
+            &app,
+            "POST",
+            &format!("/api/groups/{grp_id}/call-token"),
+            Some(&t_carol),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_tok, StatusCode::OK);
+        assert_eq!(call_tok["room"], format!("group-{grp_id}"));
+
+        // Owner leaves -> ownership transfers automatically to remaining member!
+        let (st_leave, _) = call(
+            &app,
+            "DELETE",
+            &format!("/api/groups/{grp_id}/members/{id_alice}"),
+            Some(&t_alice),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_leave, StatusCode::OK);
+        let (_, grp_after) = call(&app, "GET", &format!("/api/groups/{grp_id}"), Some(&t_bob), Value::Null).await;
+        assert_ne!(grp_after["owner_id"], id_alice);
+        assert_eq!(grp_after["members"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn permissions_52bit_webhooks_discord_compat_bots_and_masquerade() {
+        let state = test_state().await;
+        let app = router(state.clone());
+
+        let (t_owner, _id_owner) = register(&app, "p6_owner").await;
+        let (t_member, _id_member) = register(&app, "p6_member").await;
+
+        // 1. Standard server + Encrypted PQ-E2EE server (to prove Zero-Knowledge isolation!).
+        let (_, g_std) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "OpenHub"})).await;
+        let gid_std = g_std["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&t_member), json!({"code": g_std["invite_code"]})).await;
+        let (_, chans_std) = call(&app, "GET", &format!("/api/guilds/{gid_std}/channels"), Some(&t_owner), Value::Null).await;
+        let ch_std = chans_std.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        let (_, g_enc) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "ZeroKnowledgeHub", "is_encrypted": true})).await;
+        let gid_enc = g_enc["id"].as_str().unwrap().to_string();
+        let (_, chans_enc) = call(&app, "GET", &format!("/api/guilds/{gid_enc}/channels"), Some(&t_owner), Value::Null).await;
+        let ch_enc = chans_enc.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // Zero-Knowledge guarantee: Webhooks MUST be rejected on PQ-E2EE guilds!
+        let (st_wh_enc, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{ch_enc}/webhooks"),
+            Some(&t_owner),
+            json!({"name": "ForbiddenHook"}),
+        )
+        .await;
+        assert_eq!(st_wh_enc, StatusCode::BAD_REQUEST);
+
+        // 2. 52-bit permission bitfield (`1 << 24` MANAGE_WEBHOOKS, `1 << 25` MASQUERADE, plus high bit `1 << 45`)!
+        let high_52bit_mask: i64 = roles::PERM_SEND_MESSAGES | roles::PERM_MASQUERADE | (1i64 << 45);
+        let (st_role, bridge_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid_std}/roles"),
+            Some(&t_owner),
+            json!({"name": "Matrix Bridge", "color": "#0088cc", "permissions": high_52bit_mask}),
+        )
+        .await;
+        assert_eq!(st_role, StatusCode::OK, "52-bit role creation failed: {bridge_role}");
+        assert_eq!(bridge_role["permissions"].as_i64().unwrap(), high_52bit_mask);
+        let bridge_role_id = bridge_role["id"].as_str().unwrap().to_string();
+
+        // 3. Channel Webhooks: unauthenticated execution with Discord `embeds` AND GitHub `X-GitHub-Event`!
+        let (st_wh_forbid, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{ch_std}/webhooks"),
+            Some(&t_member),
+            json!({"name": "NoPermHook"}),
+        )
+        .await;
+        assert_eq!(st_wh_forbid, StatusCode::FORBIDDEN);
+
+        let (st_wh, wh) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{ch_std}/webhooks"),
+            Some(&t_owner),
+            json!({"name": "CI Pipeline", "avatar_url": "https://example.com/ci.png"}),
+        )
+        .await;
+        assert_eq!(st_wh, StatusCode::OK, "Webhook create failed: {wh}");
+        let wh_id = wh["id"].as_str().unwrap().to_string();
+        let wh_tok = wh["token"].as_str().unwrap().to_string();
+
+        // Wrong webhook secret -> 401
+        let (st_wh_bad, _) = call(
+            &app,
+            "POST",
+            &format!("/api/webhooks/{wh_id}/wrong_secret"),
+            None,
+            json!({"content": "spoof"}),
+        )
+        .await;
+        assert_eq!(st_wh_bad, StatusCode::UNAUTHORIZED);
+
+        // Discord-compatible `embeds` + `username` override!
+        let (st_wh_disc, wh_msg1) = call(
+            &app,
+            "POST",
+            &format!("/api/webhooks/{wh_id}/{wh_tok}"),
+            None,
+            json!({
+                "username": "Grafana Alert",
+                "embeds": [{
+                    "title": "CPU Normal",
+                    "url": "https://grafana.example.com/d/1",
+                    "description": "All sovereign nodes healthy",
+                    "fields": [{"name": "Region", "value": "EU-Central"}]
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(st_wh_disc, StatusCode::OK, "Discord-compat webhook failed: {wh_msg1}");
+        assert_eq!(wh_msg1["author"], "Grafana Alert");
+        assert_eq!(wh_msg1["webhook_id"], wh_id);
+        assert!(wh_msg1["content"].as_str().unwrap().contains("CPU Normal"));
+
+        // GitHub `X-GitHub-Event: push` payload!
+        let gh_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/webhooks/{wh_id}/{wh_tok}"))
+            .header("content-type", "application/json")
+            .header("x-github-event", "push")
+            .body(Body::from(
+                json!({
+                    "ref": "refs/heads/main",
+                    "repository": { "full_name": "pxcord/pxcord" },
+                    "sender": { "login": "matin", "avatar_url": "https://example.com/m.png" },
+                    "commits": [{ "id": "abcdef1234567", "message": "feat: add Stoat architecture upgrades", "url": "https://example.com/c/1" }]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let gh_res = app.clone().oneshot(gh_req).await.unwrap();
+        assert_eq!(gh_res.status(), StatusCode::OK);
+
+        // 4. First-class Bot Account (`Authorization: Bot <token>`) + `PERM_MASQUERADE`!
+        let (st_bot, bot_created) = call(
+            &app,
+            "POST",
+            "/api/bots",
+            Some(&t_owner),
+            json!({"username": "tg_bridge_bot", "bio": "Telegram Bridge"}),
+        )
+        .await;
+        assert_eq!(st_bot, StatusCode::OK, "Bot create failed: {bot_created}");
+        let bot_id = bot_created["bot"]["id"].as_str().unwrap().to_string();
+        let bot_token = bot_created["token"].as_str().unwrap().to_string();
+
+        // Inviting bot to encrypted server is blocked (Zero-Knowledge invariant).
+        let (st_inv_enc, _) = call(
+            &app,
+            "POST",
+            &format!("/api/bots/{bot_id}/invite"),
+            Some(&t_owner),
+            json!({"guild_id": gid_enc}),
+        )
+        .await;
+        assert_eq!(st_inv_enc, StatusCode::BAD_REQUEST);
+
+        // Invite bot to standard server.
+        let (st_inv, _) = call(
+            &app,
+            "POST",
+            &format!("/api/bots/{bot_id}/invite"),
+            Some(&t_owner),
+            json!({"guild_id": gid_std}),
+        )
+        .await;
+        assert_eq!(st_inv, StatusCode::OK);
+
+        let call_as_bot = |tok: &str, method: &str, uri: &str, body: Value| {
+            let app = app.clone();
+            let tok = tok.to_string();
+            let method = method.to_string();
+            let uri = uri.to_string();
+            async move {
+                let req = Request::builder()
+                    .method(method.as_str())
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bot {tok}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let b = res.into_body().collect().await.unwrap().to_bytes();
+                (st, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+            }
+        };
+
+        // Bot posts normal message -> 200 OK (`author_is_bot == true`).
+        let (st_bmsg, bmsg) = call_as_bot(
+            &bot_token,
+            "POST",
+            &format!("/api/channels/{ch_std}/messages"),
+            json!({"content": "Hello from Bot SDK!"}),
+        )
+        .await;
+        assert_eq!(st_bmsg, StatusCode::OK, "Bot post failed: {bmsg}");
+        assert_eq!(bmsg["author_is_bot"], true);
+
+        // Without `PERM_MASQUERADE`, masquerade attempt is 403 Forbidden!
+        let (st_masq_denied, _) = call_as_bot(
+            &bot_token,
+            "POST",
+            &format!("/api/channels/{ch_std}/messages"),
+            json!({
+                "content": "Spoof attempt",
+                "masquerade": { "name": "Alice (Telegram)", "color": "#0088cc" }
+            }),
+        )
+        .await;
+        assert_eq!(st_masq_denied, StatusCode::FORBIDDEN);
+
+        // Assign `Matrix Bridge` role (with `PERM_MASQUERADE = 1 << 25`) to bot -> Masquerade succeeds!
+        let (st_assign, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid_std}/members/{bot_id}/roles"),
+            Some(&t_owner),
+            json!({"role_ids": [bridge_role_id]}),
+        )
+        .await;
+        assert_eq!(st_assign, StatusCode::OK);
+
+        let (st_masq_ok, masq_msg) = call_as_bot(
+            &bot_token,
+            "POST",
+            &format!("/api/channels/{ch_std}/messages"),
+            json!({
+                "content": "Bridged message from Matrix!",
+                "masquerade": {
+                    "name": "Alice (Matrix)",
+                    "avatar": "https://example.com/alice.png",
+                    "colour": "#0088cc"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_masq_ok, StatusCode::OK, "Masquerade post failed: {masq_msg}");
+        assert_eq!(masq_msg["author"], "Alice (Matrix)");
+        assert_eq!(masq_msg["masquerade"]["color"], "#0088cc");
+
+        // Token rotation invalidates previous bot token immediately!
+        let (st_rot, rot) = call(
+            &app,
+            "POST",
+            &format!("/api/bots/{bot_id}/regenerate-token"),
+            Some(&t_owner),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st_rot, StatusCode::OK);
+        let new_bot_token = rot["token"].as_str().unwrap();
+        let (st_old_tok, _) = call_as_bot(&bot_token, "GET", "/api/me", Value::Null).await;
+        assert_eq!(st_old_tok, StatusCode::UNAUTHORIZED);
+        let (st_new_tok, me_bot) = call_as_bot(new_bot_token, "GET", "/api/me", Value::Null).await;
+        assert_eq!(st_new_tok, StatusCode::OK);
+        assert_eq!(me_bot["id"], bot_id);
+        let (refresh, _) = call_as_bot(new_bot_token, "POST", "/api/auth/refresh", Value::Null).await;
+        assert_eq!(refresh, StatusCode::FORBIDDEN);
+        let (deleted, _) = call(&app, "DELETE", &format!("/api/bots/{bot_id}"), Some(&t_owner), Value::Null).await;
+        assert_eq!(deleted, StatusCode::OK);
+        let (revoked, _) = call_as_bot(new_bot_token, "GET", "/api/me", Value::Null).await;
+        assert_eq!(revoked, StatusCode::UNAUTHORIZED);
+    }
+}
