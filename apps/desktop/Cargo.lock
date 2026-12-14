@@ -4939,7 +4939,7 @@ dependencies = [
 
 [[package]]
 name = "pxcord-desktop"
-version = "0.1.2"
+version = "0.1.21"
 dependencies = [
  "keyring",
  "reqwest 0.12.28",

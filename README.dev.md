@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="apps/ui/public/icon-512.png" alt="Pxcord Logo" width="88" height="88" />
+  <img src="apps/ui/public/icon-512.png?v=0.1.21" alt="Pxcord Logo" width="88" height="88" />
   <h1>Pxcord — <code>dev</code> branch</h1>
   <p><strong>Preview builds for testers.</strong> Newest features first, rough edges included.</p>
 </div>

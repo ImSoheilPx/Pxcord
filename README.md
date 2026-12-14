@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="apps/ui/public/icon-512.png" alt="Pxcord Logo" width="104" height="104" />
+  <img src="apps/ui/public/icon-512.png?v=0.1.21" alt="Pxcord Logo" width="104" height="104" />
   <h1>Pxcord</h1>
   <p>
     <strong>Lightweight, self-hosted private voice &amp; community chat</strong> — TeamSpeak-grade audio simplicity meets Discord-grade community features, plus mutually consented <strong>Ask to Remote Desktop</strong> for Close Friends.
