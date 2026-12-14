@@ -14,26 +14,70 @@
   <p>
     <a href="#screenshots">Screenshots</a> &bull;
     <a href="#key-features">Key Features</a> &bull;
-    <a href="#quick-start-docker-compose">Quick Start</a> &bull;
+    <a href="#install-the-stable-release">Install</a> &bull;
+    <a href="#updates">Updates</a> &bull;
+    <a href="#quick-start-docker-compose">Manual Compose</a> &bull;
     <a href="#desktop-app-tauri-2">Desktop App</a> &bull;
     <a href="#ask-to-remote-desktop-security-rules">Remote Desktop</a> &bull;
     <a href="SECURITY.md">Security</a>
   </p>
 </div>
 
-> [!TIP]
-> **Want to test the newest features?** The `dev` branch has its own guide and a one-command installer:
-> see **[README.dev.md](README.dev.md)**.
->
-> ```sh
-> curl -fsSL https://raw.githubusercontent.com/ImSoheilPx/Pxcord/dev/install.sh | sudo bash
-> ```
+## Install the stable release
+
+Use the **`main` branch** for a regular installation. For preview builds, follow the [`dev` guide](README.dev.md).
+
+1. **Prepare a Linux server.** Use an x86_64 or arm64 host with root or sudo access, Bash and curl. Allow TCP ports **80, 443 and 7881** and UDP ports **50000–50100** in your provider's firewall. The installer sets up Docker Compose, Pxcord, LiveKit and Caddy.
+2. **Connect over SSH** and run the stable installer on the server.
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/ImSoheilPx/Pxcord/main/install.sh | sudo PXCORD_BRANCH=main bash
+   ```
+
+3. **Choose a role and connection.** Press Enter for Standalone Server, then Enter for automatic HTTPS with an `sslip.io` address. For your own domain, first point two DNS A records such as `chat.example.com` and `lk.chat.example.com` at the server's public IPv4 address, then choose option 2 in the connection menu. Use DNS-only records if you use Cloudflare.
+4. **Create the owner account.** Enter a username and password, or leave the password blank to generate one. Save the login and URL printed at the end. The installer stores the configuration in `/opt/pxcord/deploy/.env`.
+5. **Sign in.** Open the HTTPS URL in a browser or enter it in the [desktop client](https://github.com/ImSoheilPx/Pxcord/releases/latest). Run `sudo pxcord status` to check the services or `sudo pxcord logs pxcord` to investigate startup errors.
+
+## Deployment roles
+
+Run `bash install.sh --plan` in a checkout to see the choices without root or changes to the host. Use one deployment per host. The installer saves `PXCORD_ROLE` in `deploy/.env`. Check it with `sudo pxcord node`.
+
+| Choice | `PXCORD_ROLE` | Current behavior |
+|---|---|---|
+| 1. Standalone Server | `standalone` | Default. Independent web, API, SQLite, uploads and LiveKit. |
+| 2. Primary Server | `primary` | Same full stack, marked as the intended primary. All traffic stays local by default. |
+| 3. Full Replica Node | `replica` | Preview only. The installer stops before making changes. |
+| 4. Edge Node | `edge` | LiveKit with HTTPS on a dedicated host. No Pxcord login, API, database or file service. |
+| 5. Hybrid Node | `hybrid` | Preview only. Offline writes and reconciliation are pending. |
+
+For a Germany primary and an optional Iran media host, start with the [installation and verification guide](docs/NODE_ARCHITECTURE.md#installation). Keep the primary on its local LiveKit for normal use. **A manual switch to an edge moves all real-time media, including video and screen sharing.** Per-room routing, replication and automatic regional failover are planned.
+
+## Updates
+
+**Already running the combined image?** Run `sudo pxcord backup` and then `sudo pxcord update` once. This installs the new commands and mounts the web volume while keeping your database, uploads and configuration. Manual Compose users can follow the [migration steps](#independent-client-and-server-updates).
+
+To update the server and its hosted web client together, run this on the server.
+
+```sh
+sudo pxcord update both
+```
+
+The installer pulls both images in parallel, prepares any necessary source builds, then checks the updated API before switching the web files. LiveKit and Caddy keep running. A server restart can briefly interrupt connections. Refresh the browser to load the new client.
+
+| Command | Scope |
+|---|---|
+| `sudo pxcord update both` | Server and hosted web client |
+| `sudo pxcord update web` | Web client only, leaving the server running |
+| `sudo pxcord update server` | API and WebSocket server only |
+| `sudo pxcord update` or `sudo pxcord update all` | Full installation, including LiveKit, Caddy when enabled, and the management command |
+
+Updates follow the installed branch. Existing servers without a saved role default to `standalone`. On an edge use `sudo pxcord update all` to refresh only the media stack and helper. Component updates and database backups apply to full servers. Each desktop user can update separately through **Settings → Updates**.
 
 <p align="center">
   <img src="docs/screenshots/dark-workspace.png" alt="Pxcord Dark Theme — Default Squad Hub Server" width="100%" />
 </p>
 
-Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**, and **Linux**: every fresh deployment automatically boots with a pre-configured **Squad** Main Hub Server (bundled icon, banner, default hoisted roles, read-only guide channels, AFK lounge, and auto-join for new members) and role-based server-creation quotas so your private host stays organized and secure.
+Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**, and **Linux**. Fresh full servers default to a pre-configured **Squad** Main Hub Server (bundled icon, banner, default hoisted roles, read-only guide channels, AFK lounge, and auto-join for new members) and role-based server-creation quotas.
 
 ---
 
@@ -84,9 +128,9 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 - **Full Coverage**: messages, edits, replies, pins, threads, multi-file attachments (up to 10 per message, encrypted client-side with JPEG, PNG and WebP metadata removal, ThumbHash blur previews, `blob.enc` metadata stripping + SHA-256 verification), **Text-in-Voice**, **256-bit SFrame LiveKit voice/video/screen-share**, and optional **PQ-E2EE 1-on-1 DMs, Group DMs &amp; Saved Messages**
 - **Key verification** uses signed device bindings, signed epoch transitions, owner-signed admission, safety numbers and local encryption pins. See [the security model](SECURITY.md) for key retention, trust assumptions and recovery limits.
 
-### Sovereign Multi-Node Architecture (Zero-SPOF Regional Resilience)
-- **Connect Multiple Independent Nodes in One App**: link completely autonomous Pxcord nodes across countries (e.g., an **Iran** edge node for intranet/blackout resilience + a **Germany** node for European gaming / VPN routes)
-- **Zero Single Point of Failure**: every node runs its own SQLite + LiveKit stack with **parallel independent WebSockets** and **multi-endpoint fallback URLs** — if one country or node goes offline, your other nodes and servers stay 100% live
+### Independent servers in one client
+- Each full server has its own SQLite database, uploads and WebSocket connection. Adding a second server does not copy accounts, channels, messages or attachments.
+- Fallback URLs must reach the same server identity. An independent server or a LiveKit edge cannot serve as a mirror of your chat history.
 - **Unified Cryptographic Identity**: sign in across any number of nodes with one local **Ed25519 Master Identity** via domain-bound challenge-response (`POST /api/auth/key/challenge` + `verify`), backed by an optional zero-knowledge Argon2id + AES-256-GCM Recovery Vault
 - **Cross-Node UX**: unified server rail with country pills (`IR`, `DE`, …) and lock badges, node selector when creating servers, live RTT latency probes, and cross-node invite codes (`CODE@host`)
 
@@ -133,22 +177,47 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 
 ## Quick Start (Docker Compose)
 
+For a manual installation on Linux, clone the stable branch and prepare the configuration.
+
 ```sh
-cd deploy
+git clone --branch main --depth 1 https://github.com/ImSoheilPx/Pxcord.git
+cd Pxcord/deploy
 cp .env.example .env
-# Edit deploy/.env and set PXCORD_JWT_SECRET and LIVEKIT_API_SECRET
-# (Update matching key/secret in deploy/livekit.yaml)
-docker compose up -d --build
-# Open http://localhost:8080
 ```
+
+Generate two different secrets by running `openssl rand -hex 32` twice. Set `PXCORD_JWT_SECRET` and `LIVEKIT_API_SECRET` in `.env`. In `livekit.yaml`, set the value under `keys.devkey` to the same LiveKit secret. If you change `LIVEKIT_API_KEY`, also change the key name and `webhook.api_key`. For a public installation, configure [HTTPS](#production-https--wss-automatic-lets-encrypt-via-caddy) before starting.
+
+```sh
+docker compose up -d --build
+docker compose ps
+```
+
+For local testing, open `http://localhost:8080`. The first registered account becomes the owner unless you configured an owner account in advance.
+
+### Independent client and server updates
+
+The desktop app and web client share a client version. The Rust API and WebSocket server has its own version. Open **Network Nodes** to see the client version and the version reported by each server.
+
+Compose runs the `web` container once to publish a complete UI bundle to a shared volume. The `pxcord` server reads that volume at `/srv/web/current`. The website, API and WebSocket keep the same public address. The server image alone provides the API and WebSocket. A standalone server can also serve a separately built UI through `PXCORD_WEB_DIR`.
+
+**Manual migration from the combined image** — back up your data, update the existing checkout and run `docker compose up -d --build` once in the same `deploy/` directory. Keep the existing Compose project name so the database and uploads stay on the same volume. Include `--profile tls` if you use bundled Caddy.
+
+| What to update | Installer command | Manual Compose with prebuilt images, from `deploy/` |
+|---|---|---|
+| Server and hosted web client | `sudo pxcord update both` | `docker compose pull pxcord web && docker compose up -d --no-deps pxcord && docker compose run --rm --no-deps web` |
+| Web client, keeping voice and chat connected | `sudo pxcord update web` | `docker compose pull web && docker compose run --rm --no-deps web` |
+| API and WebSocket server | `sudo pxcord update server` | `docker compose pull pxcord && docker compose up -d --no-deps pxcord` |
+| Desktop client | Settings → Updates | Download the desktop installer from GitHub Releases |
+
+Use `docker compose build web` or `docker compose build pxcord` in place of the corresponding pull for source builds. Refresh the browser to load a new web client. See [Independent releases](CONTRIBUTING.md#independent-releases) for tags and version management.
 
 ### Production HTTPS / WSS (Automatic Let's Encrypt via Caddy)
 Browsers only expose microphone and screen capture over `https://` or `localhost`. For real servers:
-1. Set `PXCORD_DOMAIN`, `LIVEKIT_DOMAIN`, `LIVEKIT_URL=wss://<LIVEKIT_DOMAIN>`, and strong secrets in `deploy/.env`.
-2. Start with the TLS profile:
+1. Point both DNS records at the host and allow the [installation ports](#install-the-stable-release).
+2. Set `PXCORD_DOMAIN=chat.example.com`, `LIVEKIT_DOMAIN=lk.chat.example.com` and `LIVEKIT_URL=wss://lk.chat.example.com` in `deploy/.env`, substituting your actual domains.
+3. Start with the TLS profile from the `deploy/` directory.
 
 ```sh
-cd deploy
 docker compose --profile tls up -d --build
 ```
 
@@ -172,6 +241,8 @@ The node creates and stores its VAPID key in SQLite. Keep that database when upd
 | `LIVEKIT_API_KEY` | `devkey` | LiveKit API key (must match `livekit.yaml`) |
 | `LIVEKIT_API_SECRET` | *(required in prod)* | LiveKit API secret (must match `livekit.yaml`) |
 | `PXCORD_WEB_DIR` | `apps/ui/dist` | Path to built web UI static assets |
+| `PXCORD_IMAGE` | `ghcr.io/imsoheilpx/pxcord:main` | Compose server image |
+| `PXCORD_WEB_IMAGE` | `ghcr.io/imsoheilpx/pxcord-web:main` | Compose web client image |
 | `PXCORD_UPLOAD_DIR` | `uploads` | Directory for attachments, avatars, icons, banners, emojis, stickers, sounds |
 | `PXCORD_NODE_NAME` | *(unset)* | Optional override. Leave empty to retain the label saved in Security & Limits. |
 | `PXCORD_PUBLIC_URL` | *(see below)* | Comma-separated trusted origins for key sign-in and device linking, including the scheme and any non-default port. |
@@ -233,8 +304,10 @@ Enter your server URL on the login screen. On macOS, grant Screen Recording and 
 
 ```sh
 # Backend, PQ-E2EE crypto core, remote policy & desktop tests + strict Clippy
-cargo test -p pxcord-crypto -p pxcord-server -p pxcord-remote -p pxcord-desktop
-cargo clippy -p pxcord-crypto -p pxcord-server -p pxcord-remote -p pxcord-desktop --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace
+cargo clippy --locked --manifest-path apps/desktop/Cargo.toml -p pxcord-remote --all-targets -- -D warnings
 
 # Build the local server for the two-account client protocol test
 cargo build -p pxcord-server

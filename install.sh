@@ -17,13 +17,19 @@
 #    PXCORD_BRANCH        git branch to deploy                (default: main)
 #    PXCORD_REPO          git repository                      (default: GitHub repo)
 #    PXCORD_DIR           install directory                   (default: /opt/pxcord)
+#    PXCORD_ROLE          standalone | primary | edge (use --plan for replica or hybrid)
+#    PXCORD_PRIMARY_URL   HTTPS origin of Pxcord for edge webhooks
+#    PXCORD_NODE_NAME     optional server display name
+#    PXCORD_NODE_REGION   optional region label
+#    PXCORD_NODE_COUNTRY  optional two-letter country code
 #    PXCORD_MODE          tls | http                          (default: tls)
 #    PXCORD_PORT          Pxcord HTTP/WS port                 (default: 8080)
 #    PXCORD_DOMAIN        your domain; empty = free <ip>.sslip.io domain
 #    LIVEKIT_DOMAIN        voice domain                        (default: lk.<PXCORD_DOMAIN>)
 #    PXCORD_ADMIN_USER    first owner account                 (default: admin)
 #    PXCORD_ADMIN_PASS    owner password                      (default: random)
-#    PXCORD_IMAGE         prebuilt Docker image               (default: <GHCR_MIRROR>/imsoheilpx/pxcord:<branch>)
+#    PXCORD_IMAGE         server image                        (default: <GHCR_MIRROR>/imsoheilpx/pxcord:<branch>)
+#    PXCORD_WEB_IMAGE     web client image                    (default: <GHCR_MIRROR>/imsoheilpx/pxcord-web:<branch>)
 #    GHCR_MIRROR           GitHub registry host or mirror      (default: ghcr.io; Iran: ghcr-mirror.liara.ir or focker.ir/ghcr.io)
 #    PXCORD_BUILD_LOCAL=1 force building from source instead of pulling the prebuilt image
 #    DOCKER_MIRROR         Docker Hub mirror, e.g. https://docker.arvancloud.ir
@@ -35,6 +41,8 @@ set -Eeuo pipefail
 PXCORD_REPO="${PXCORD_REPO:-https://github.com/ImSoheilPx/Pxcord.git}"
 PXCORD_BRANCH="${PXCORD_BRANCH:-main}"
 PXCORD_DIR="${PXCORD_DIR:-/opt/pxcord}"
+PXCORD_ROLE="${PXCORD_ROLE:-}"
+PXCORD_PRIMARY_URL="${PXCORD_PRIMARY_URL:-}"
 PXCORD_MODE="${PXCORD_MODE:-}"
 PXCORD_PORT="${PXCORD_PORT:-}"
 PXCORD_DOMAIN="${PXCORD_DOMAIN:-}"
@@ -42,8 +50,7 @@ LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-}"
 PXCORD_ADMIN_USER="${PXCORD_ADMIN_USER:-}"
 PXCORD_ADMIN_PASS="${PXCORD_ADMIN_PASS:-}"
 GHCR_MIRROR="${GHCR_MIRROR:-}"; GHCR_MIRROR="${GHCR_MIRROR#https://}"; GHCR_MIRROR="${GHCR_MIRROR#http://}"; GHCR_MIRROR="${GHCR_MIRROR%/}"
-PXCORD_IMAGE_EXPLICIT=0; [ -n "${PXCORD_IMAGE:-}" ] && PXCORD_IMAGE_EXPLICIT=1
-PXCORD_IMAGE="${PXCORD_IMAGE:-${GHCR_MIRROR:-ghcr.io}/imsoheilpx/pxcord:${PXCORD_BRANCH}}"
+PXCORD_UPDATE="${PXCORD_UPDATE:-all}"
 PXCORD_BUILD_LOCAL="${PXCORD_BUILD_LOCAL:-0}"
 DOCKER_MIRROR="${DOCKER_MIRROR:-}"
 PXCORD_SKIP_SWAP="${PXCORD_SKIP_SWAP:-0}"
@@ -261,6 +268,136 @@ resolve_ip() { (getent ahostsv4 "$1" 2>/dev/null || true) | awk 'NR==1 {print $1
 
 env_get() { grep -E "^$1=" "$DEPLOY/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true; }
 
+describe_role() {
+  case "$1" in
+    standalone) info "Standalone Server — web, API, local database, uploads and LiveKit." ;;
+    primary) info "Primary Server — full stack with local LiveKit. Replication and regional routing are not enabled." ;;
+    replica) info "Full Replica Node (planned) — complete standby with verified media and controlled promotion." ;;
+    edge) info "Edge Node — dedicated LiveKit and HTTPS only. No chat, files, web client or database. Pair manually." ;;
+    hybrid) info "Hybrid Node (planned) — minimal sync, local chat/files/voice during outages, then reconciliation." ;;
+    *) die "Use PXCORD_ROLE=standalone, primary, replica, edge or hybrid." ;;
+  esac
+}
+
+select_role() {
+  local saved="" choice
+  if [ -f "$DEPLOY/.env" ]; then
+    saved="$(env_get PXCORD_ROLE)"
+    saved="${saved:-standalone}"
+    PXCORD_ROLE="${PXCORD_ROLE:-$saved}"
+    if [ "$saved" != "$PXCORD_ROLE" ]; then
+      [[ "$saved/$PXCORD_ROLE/$PXCORD_UPDATE" = standalone/primary/all ]] ||
+        die "Existing role is $saved. Use a separate host for a different deployment."
+    fi
+  elif [ -e "$DEPLOY/livekit.generated.yaml" ]; then
+    die "Missing deploy/.env for an existing installation. Restore it from backup before continuing."
+  elif [ -z "$PXCORD_ROLE" ]; then
+    step "Choose a deployment role"
+    info "1) Standalone Server (default)"
+    info "2) Primary Server (full server, local voice)"
+    info "3) Full Replica Node (preview only)"
+    info "4) Edge Node (LiveKit only)"
+    info "5) Hybrid Node (preview only)"
+    choice="$(ask "Role" 1)"
+    case "$choice" in
+      1) PXCORD_ROLE=standalone ;; 2) PXCORD_ROLE=primary ;;
+      3) PXCORD_ROLE=replica ;; 4) PXCORD_ROLE=edge ;;
+      5) PXCORD_ROLE=hybrid ;; *) die "Pick a role from 1 to 5." ;;
+    esac
+  fi
+  describe_role "$PXCORD_ROLE"
+  case "$PXCORD_ROLE" in
+    replica|hybrid) die "Preview only. Sync is unavailable. See docs/NODE_ARCHITECTURE.md. Nothing installed." ;;
+    edge)
+      [ "$PXCORD_UPDATE" = all ] || die "An edge has no server or web client. Use pxcord update all."
+      [ "${PXCORD_MODE:-tls}" = tls ] || die "Edge requires TLS."
+      PXCORD_MODE=tls
+      if [ -n "$saved" ]; then
+        PXCORD_PRIMARY_URL="$(env_get PXCORD_PRIMARY_URL)"
+        LIVEKIT_DOMAIN="$(env_get LIVEKIT_DOMAIN)"
+        [ "$(env_get COMPOSE_FILE)" = docker-compose.edge.yml ] &&
+          [ "$(env_get COMPOSE_PROJECT_NAME)" = pxcord-edge ] &&
+          [ -n "$(env_get LIVEKIT_API_KEY)" ] && [ -n "$(env_get LIVEKIT_API_SECRET)" ] &&
+          [ -n "$LIVEKIT_DOMAIN" ] && [ -n "$PXCORD_PRIMARY_URL" ] ||
+          die "Incomplete edge config. Restore deploy/.env from backup."
+      fi
+      PXCORD_PRIMARY_URL="${PXCORD_PRIMARY_URL:-$(ask "Primary HTTPS origin (https://chat.example.com)")}"
+      PXCORD_PRIMARY_URL="${PXCORD_PRIMARY_URL%/}"
+      LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-$(ask "DNS name for this LiveKit edge (lk.example.com)")}"
+      [[ "$PXCORD_PRIMARY_URL" = https://* ]] && valid_domain "${PXCORD_PRIMARY_URL#https://}" ||
+        die "PXCORD_PRIMARY_URL must be https:// followed by a DNS name."
+      valid_domain "$LIVEKIT_DOMAIN" || die "LIVEKIT_DOMAIN must be a DNS name, without scheme or path."
+      [[ "${PXCORD_PRIMARY_URL,,}" != "https://${LIVEKIT_DOMAIN,,}" ]] || die "Use distinct primary and edge domains."
+      export COMPOSE_FILE=docker-compose.edge.yml COMPOSE_PROJECT_NAME=pxcord-edge
+      ;;
+    *)
+      [ "$(env_get COMPOSE_FILE)" != docker-compose.edge.yml ] || die "Edge Compose file in deploy/.env. Check the deployment role."
+      ;;
+  esac
+}
+
+valid_domain() {
+  local LC_ALL=C label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+  [[ ${#1} -le 253 && "$1" =~ ^($label\.)+[a-zA-Z]{2,63}$ ]]
+}
+
+configure_edge() {
+  if [ -f "$DEPLOY/.env" ]; then
+    ok "Keeping existing LiveKit credentials and endpoints"
+    return
+  fi
+  local key secret
+  key="pxcord$(rand_hex 4)"
+  secret="$(rand_hex 32)"
+  umask 077
+  cat > "$DEPLOY/.env" <<EOF
+PXCORD_ROLE=edge
+COMPOSE_FILE=docker-compose.edge.yml
+COMPOSE_PROJECT_NAME=pxcord-edge
+COMPOSE_PROFILES=tls
+PXCORD_MODE=tls
+PXCORD_PRIMARY_URL=$PXCORD_PRIMARY_URL
+LIVEKIT_DOMAIN=$LIVEKIT_DOMAIN
+LIVEKIT_URL=wss://$LIVEKIT_DOMAIN
+LIVEKIT_HTTP_URL=https://$LIVEKIT_DOMAIN
+LIVEKIT_API_KEY=$key
+LIVEKIT_API_SECRET=$secret
+EOF
+  umask 022
+  ok "Wrote $DEPLOY/.env for LiveKit only"
+}
+
+# Follow the deployment branch for managed tags. Preserve custom images and version pins.
+configure_images() {
+  local registry="${GHCR_MIRROR:-ghcr.io}" saved key repo image
+  saved="$(env_get PXCORD_IMAGE)"
+  if [ -z "$GHCR_MIRROR" ] && [[ "$saved" =~ ^(.+)/imsoheilpx/pxcord:[^:/]+$ ]]; then
+    registry="${BASH_REMATCH[1]}"
+  fi
+  for key in PXCORD_IMAGE PXCORD_WEB_IMAGE; do
+    repo=imsoheilpx/pxcord
+    if [ "$key" = PXCORD_WEB_IMAGE ]; then repo=imsoheilpx/pxcord-web; fi
+    saved="$(env_get "$key")"
+    image="${!key:-}"
+    if [ -z "$image" ]; then
+      case "$saved" in
+        "") image="$registry/$repo:$PXCORD_BRANCH" ;;
+        */"$repo":main|*/"$repo":dev) image="${GHCR_MIRROR:-${saved%/$repo:*}}/$repo:$PXCORD_BRANCH" ;;
+        *) image="$saved" ;;
+      esac
+    fi
+    printf -v "$key" '%s' "$image"
+    if [ "$FRESH" = 0 ] && [ "$saved" != "$image" ]; then
+      if grep -q "^$key=" "$DEPLOY/.env"; then
+        sed -i "s|^$key=.*|$key=$image|" "$DEPLOY/.env"
+      else
+        printf '\n%s=%s\n' "$key" "$image" >> "$DEPLOY/.env"
+      fi
+      ok "$key set to $image"
+    fi
+  done
+}
+
 configure_port() {
   local saved_port="${1:-8080}"
   PXCORD_PORT="${PXCORD_PORT:-$saved_port}"
@@ -272,6 +409,7 @@ configure_port() {
 
 configure() {
   step "Configuring"
+  if [ "$PXCORD_ROLE" = edge ]; then configure_edge; return; fi
   if [ -f "$DEPLOY/.env" ] && grep -q '^LIVEKIT_API_KEY=' "$DEPLOY/.env"; then
     ok "Existing configuration found ($DEPLOY/.env) — keeping it"
     PXCORD_MODE="$(env_get PXCORD_MODE)"; PXCORD_MODE="${PXCORD_MODE:-tls}"
@@ -280,29 +418,16 @@ configure() {
     PXCORD_ADMIN_USER="$(env_get PXCORD_ADMIN_USER)"
     PXCORD_ADMIN_PASS="$(env_get PXCORD_ADMIN_PASS)"
     PUBLIC_IP="$(env_get PXCORD_SERVER_IP)"
-    # Keep the prebuilt image tag in sync with the branch being deployed (e.g. dev -> main),
-    # preserving a previously chosen GHCR mirror unless a new one / an explicit image is given.
-    local saved_image
-    saved_image="$(env_get PXCORD_IMAGE)"
-    if [ "$PXCORD_IMAGE_EXPLICIT" != 1 ] && [ -z "$GHCR_MIRROR" ] &&
-      [[ "$saved_image" =~ ^(.+)/imsoheilpx/pxcord:[^:/]+$ ]]; then
-      PXCORD_IMAGE="${BASH_REMATCH[1]}/imsoheilpx/pxcord:${PXCORD_BRANCH}"
-    fi
-    if [ -z "$saved_image" ]; then
-      printf '\nPXCORD_IMAGE=%s\n' "$PXCORD_IMAGE" >> "$DEPLOY/.env"
-      ok "Image set to ${PXCORD_IMAGE}"
-    elif [ "$saved_image" != "$PXCORD_IMAGE" ]; then
-      if [[ "$saved_image" =~ /imsoheilpx/pxcord:[^:/]+$ ]] || [ "$PXCORD_IMAGE_EXPLICIT" = 1 ] || [ -n "$GHCR_MIRROR" ]; then
-        sed -i "s|^PXCORD_IMAGE=.*|PXCORD_IMAGE=${PXCORD_IMAGE}|" "$DEPLOY/.env"
-        ok "Switched image ${saved_image} → ${PXCORD_IMAGE}"
-      else
-        PXCORD_IMAGE="$saved_image"
-        ok "Keeping custom image ${PXCORD_IMAGE}"
-      fi
-    fi
+    FRESH=0
+    configure_images
     local saved_port
     saved_port="$(env_get PXCORD_PORT)"
     configure_port "$saved_port"
+    if grep -q '^PXCORD_ROLE=' "$DEPLOY/.env"; then
+      sed -i "s/^PXCORD_ROLE=.*/PXCORD_ROLE=$PXCORD_ROLE/" "$DEPLOY/.env"
+    else
+      printf '\nPXCORD_ROLE=%s\n' "$PXCORD_ROLE" >> "$DEPLOY/.env"
+    fi
     if [ "$PXCORD_PORT" != "$saved_port" ]; then
       if grep -q '^PXCORD_PORT=' "$DEPLOY/.env"; then
         sed -i "s/^PXCORD_PORT=.*/PXCORD_PORT=${PXCORD_PORT}/" "$DEPLOY/.env"
@@ -314,10 +439,15 @@ configure() {
         sed -i "s|^PXCORD_PUBLIC_URL=.*|PXCORD_PUBLIC_URL=http://${PUBLIC_IP}:${PXCORD_PORT}|" "$DEPLOY/.env"
       fi
     fi
-    FRESH=0
     return 0
   fi
   FRESH=1
+  local field
+  for field in "${PXCORD_NODE_NAME:-}" "${PXCORD_NODE_REGION:-}"; do
+    [[ "$field" =~ ^[[:alnum:]\ ._-]*$ ]] || die "Use letters, numbers, spaces, dots, _ or - in node labels."
+  done
+  [[ "${PXCORD_NODE_COUNTRY:-}" =~ ^([A-Za-z]{2})?$ ]] || die "Use a two-letter node country code."
+  configure_images
   configure_port
 
   PUBLIC_IP="$(public_ip)"
@@ -380,10 +510,12 @@ configure() {
 # Generated by install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ). Keep this file secret.
 # After editing, apply with:  pxcord restart
 # To change PXCORD_PORT, run:  PXCORD_PORT=8090 pxcord update
+PXCORD_ROLE=$PXCORD_ROLE
 PXCORD_MODE=${PXCORD_MODE}
 PXCORD_PORT=${PXCORD_PORT}
 COMPOSE_PROFILES=${profiles}
 PXCORD_IMAGE=${PXCORD_IMAGE}
+PXCORD_WEB_IMAGE=${PXCORD_WEB_IMAGE}
 PXCORD_SERVER_IP=${PUBLIC_IP}
 
 PXCORD_JWT_SECRET=$(rand_hex 32)
@@ -396,9 +528,9 @@ PXCORD_DOMAIN=${PXCORD_DOMAIN}
 LIVEKIT_DOMAIN=${LIVEKIT_DOMAIN}
 PXCORD_PUBLIC_URL=${public_url}
 
-PXCORD_NODE_NAME=
-PXCORD_NODE_REGION=
-PXCORD_NODE_COUNTRY=
+PXCORD_NODE_NAME=${PXCORD_NODE_NAME:-}
+PXCORD_NODE_REGION=${PXCORD_NODE_REGION:-}
+PXCORD_NODE_COUNTRY=${PXCORD_NODE_COUNTRY:-}
 PXCORD_SEED_DEFAULT_GUILD=true
 
 # Only used on the very first boot (empty database) to create the owner account.
@@ -411,7 +543,9 @@ EOF
 
 # Regenerated on every run from .env so LiveKit's key always matches pxcord-server.
 write_livekit_config() {
-  local key secret
+  local key secret origin
+  if [ "$PXCORD_ROLE" = edge ]; then origin="$PXCORD_PRIMARY_URL"
+  else origin="http://127.0.0.1:${PXCORD_PORT}"; fi
   key="$(env_get LIVEKIT_API_KEY)"; secret="$(env_get LIVEKIT_API_SECRET)"
   [ -n "$key" ] && [ -n "$secret" ] || die "LIVEKIT_API_KEY / LIVEKIT_API_SECRET missing in $DEPLOY/.env"
   umask 077
@@ -428,9 +562,13 @@ keys:
 webhook:
   api_key: ${key}
   urls:
-    - http://127.0.0.1:${PXCORD_PORT}/api/livekit/webhook
+    - ${origin}/api/livekit/webhook
 EOF
   umask 022
+  if [ "$PXCORD_ROLE" = edge ]; then
+    chmod 600 "$DEPLOY/livekit.generated.yaml"
+    return
+  fi
   chmod 644 "$DEPLOY/livekit.generated.yaml"   # read by the livekit container user
   cat > "$DEPLOY/docker-compose.override.yml" <<'EOF'
 # Generated by install.sh — uses the LiveKit config generated from deploy/.env.
@@ -459,7 +597,8 @@ check_ports() {
       if confirm "Stop and disable '$owner' now?" n; then
         systemctl disable --now "$owner" >/dev/null 2>&1 || warn "Could not stop $owner — stop it manually."
       else
-        warn "Keeping '$owner'. Disabling bundled Caddy — point '$owner' to 127.0.0.1:${PXCORD_PORT} ($PXCORD_DOMAIN) and 127.0.0.1:7880 ($LIVEKIT_DOMAIN)."
+        warn "Keeping '$owner'. Disabling bundled Caddy. Proxy $LIVEKIT_DOMAIN to 127.0.0.1:7880."
+        if [ "$PXCORD_ROLE" != edge ]; then warn "Proxy $PXCORD_DOMAIN to 127.0.0.1:${PXCORD_PORT}."; fi
         sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/' "$DEPLOY/.env"
         EXTERNAL_PROXY=1
         return 0
@@ -488,21 +627,35 @@ open_firewall() {
 }
 
 # ---------------------------------------------------------------- management
-install_cli() {
-  cat > /usr/local/bin/pxcord <<EOF
+render_cli() {
+  cat <<EOF
 #!/usr/bin/env bash
 # Pxcord management helper (installed by install.sh)
 set -euo pipefail
 DIR="${PXCORD_DIR}"
 cd "\$DIR/deploy"
+ROLE="$PXCORD_ROLE"
+if [ "\$ROLE" = edge ]; then
+  grep -qx 'PXCORD_ROLE=edge' .env && grep -qx 'COMPOSE_FILE=docker-compose.edge.yml' .env ||
+    { echo "Missing or inconsistent edge configuration. Restore deploy/.env first." >&2; exit 1; }
+  export COMPOSE_FILE=docker-compose.edge.yml COMPOSE_PROJECT_NAME=pxcord-edge
+  case "\${1:-help}" in
+    update) [ "\${2:-all}" = all ] || { echo "Edge supports only update all." >&2; exit 1; } ;;
+    info|node) grep -E '^(PXCORD_ROLE|LIVEKIT_URL|PXCORD_PRIMARY_URL)=' .env; exit ;;
+    status|start|stop|restart|logs|uninstall) ;;
+    backup) echo "Edge has no Pxcord database or uploads." >&2; exit 1 ;;
+    *) echo "Usage: pxcord status | node | info | logs [livekit|caddy] | start | stop | restart | update all | uninstall"; exit ;;
+  esac
+fi
 case "\${1:-help}" in
+  node)     grep -E '^(PXCORD_ROLE|PXCORD_NODE_NAME|PXCORD_NODE_REGION|PXCORD_NODE_COUNTRY|PXCORD_PUBLIC_URL|LIVEKIT_URL)=' .env ;;
   status)   docker compose ps ;;
   logs)     shift; docker compose logs -f --tail=200 "\$@" ;;
   restart)  docker compose up -d --force-recreate ;;
   stop)     docker compose stop ;;
   start)    docker compose up -d ;;
   update)   curl -fsSL "https://raw.githubusercontent.com/ImSoheilPx/Pxcord/\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)/install.sh" \\
-              | PXCORD_DIR="\$DIR" PXCORD_BRANCH="\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)" PXCORD_YES=1 bash ;;
+              | PXCORD_DIR="\$DIR" PXCORD_BRANCH="\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)" PXCORD_UPDATE="\${2:-all}" PXCORD_YES=1 bash ;;
   backup)   out="\$DIR/backup-\$(date +%Y%m%d-%H%M%S).tar.gz"
             docker compose stop pxcord
             docker run --rm -v deploy_pxcord-data:/data -v "\$DIR:/out" alpine tar czf "/out/\$(basename "\$out")" -C /data .
@@ -516,11 +669,15 @@ case "\${1:-help}" in
             echo "Pxcord removed." ;;
   *) cat <<'H'
 Usage: pxcord <command>
+  node        show deployment role and endpoints
   status      show containers
-  logs [svc]  follow logs (svc: pxcord | livekit | caddy)
+  logs [svc]  follow logs (svc: pxcord | web | livekit | caddy)
   restart     apply .env changes / restart everything
   start|stop  start or stop the stack
-  update      pull the latest code from the same branch and rebuild
+  update         refresh the full stack and installer (same as update all)
+  update both    update the server and web client together, keeping LiveKit and Caddy running
+  update web     replace the web client without restarting the server
+  update server  update only the API and WebSocket server
   backup      archive the database + uploads
   info        print URL and owner login
   uninstall   remove everything (asks first)
@@ -528,32 +685,105 @@ H
   ;;
 esac
 EOF
-  chmod 755 /usr/local/bin/pxcord
+}
+
+install_cli() {
+  local target="${1:-/usr/local/bin/pxcord}" tmp
+  # Replace atomically via a new inode so a running `pxcord update` does not
+  # read past its old EOF into the rewritten script.
+  tmp="$(mktemp "${target}.XXXXXX")"
+  if ! render_cli > "$tmp" || ! chmod 755 "$tmp" || ! mv -f "$tmp" "$target"; then
+    rm -f "$tmp"
+    die "Failed to install $target"
+  fi
   ok "Installed the 'pxcord' command (try: pxcord help)"
 }
 
 # --------------------------------------------------------------------- start
+prepare_images() {
+  local service key image i
+  local -a services=("$@") pulls=() builds=()
+  if [ "$PXCORD_BUILD_LOCAL" != 1 ]; then
+    # Fetch both images in parallel. Keep local builds sequential on small hosts.
+    for service in "${services[@]}"; do
+      docker compose pull "$service" &
+      pulls+=("$!")
+    done
+    for i in "${!pulls[@]}"; do
+      if ! wait "${pulls[$i]}"; then builds+=("${services[$i]}"); fi
+    done
+  else
+    builds=("${services[@]}")
+  fi
+  for service in "${builds[@]}"; do
+    key=PXCORD_IMAGE
+    if [ "$service" = web ]; then key=PXCORD_WEB_IMAGE; fi
+    image="${!key:-$(env_get "$key")}"
+    if [ -n "$image" ] && [[ "$image" != *":$PXCORD_BRANCH" ]]; then
+      die "Refusing to replace a pinned image ($image) with a branch build."
+    fi
+    step "Building $service from source"
+    docker compose build "$service" || die "Could not build $service."
+  done
+}
+
+update_component() {
+  cd "$DEPLOY"
+  local -a services=()
+  if [ "$PXCORD_UPDATE" != web ]; then
+    configure_port "$(env_get PXCORD_PORT)"
+    services+=(pxcord)
+  fi
+  if [ "$PXCORD_UPDATE" != server ]; then services+=(web); fi
+  prepare_images "${services[@]}"
+
+  # Keep the existing web bundle live until the updated API is ready.
+  if [ "$PXCORD_UPDATE" != web ]; then
+    docker compose up -d --no-build --no-deps pxcord
+    wait_for_server
+    ok "Server updated"
+  fi
+  if [ "$PXCORD_UPDATE" != server ]; then
+    docker compose run --rm --no-deps web
+    ok "Web client updated"
+  fi
+}
+
 start_stack() {
   cd "$DEPLOY"
-  if [ "$PXCORD_BUILD_LOCAL" != "1" ]; then
-    step "Pulling prebuilt images (${PXCORD_IMAGE})"
-    if docker compose pull 2>/dev/null; then
-      ok "Prebuilt images downloaded"
-      docker compose up -d --no-build --remove-orphans \
-        || die "docker compose failed to start."
-    else
-      warn "Prebuilt image not available yet — falling back to building from source (~5-15 minutes)."
-      docker compose pull --quiet --ignore-buildable 2>/dev/null || true
-      docker compose up -d --build --remove-orphans \
-        || die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
-    fi
-  else
-    step "Building and starting Pxcord from source (~5-15 minutes)"
-    docker compose pull --quiet --ignore-buildable 2>/dev/null || true
-    docker compose up -d --build --remove-orphans \
-      || die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
+  if [ "$PXCORD_ROLE" = edge ]; then
+    step "Starting LiveKit edge"
+    docker compose pull
+    docker compose up -d --no-build --force-recreate
+    local attempt
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+      if docker compose ps --status running --services | grep -Fxq livekit &&
+          curl -fsS -o /dev/null --max-time 3 http://127.0.0.1:7880/ 2>/dev/null; then
+        ok "LiveKit is responding locally"
+        return
+      fi
+      sleep 2
+    done
+    die "LiveKit did not start. Check pxcord logs livekit."
   fi
+  step "Preparing server ($PXCORD_IMAGE) and web client ($PXCORD_WEB_IMAGE)"
+  prepare_images pxcord web
+  docker compose pull --quiet --ignore-buildable 2>/dev/null || true
+  docker compose up -d --no-build --remove-orphans || die "docker compose failed to start."
 
+  wait_for_server
+  if [ "$PXCORD_MODE" = tls ] && [ "${EXTERNAL_PROXY:-0}" = "0" ]; then
+    info "Waiting for the HTTPS certificate for $PXCORD_DOMAIN…"
+    local attempt
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+      curl -fsS -o /dev/null --max-time 5 "https://$PXCORD_DOMAIN/" 2>/dev/null && { ok "HTTPS is live"; return 0; }
+      sleep 4
+    done
+    warn "HTTPS isn't ready yet. Check DNS, ports 80/443, then:  pxcord logs caddy"
+  fi
+}
+
+wait_for_server() {
   info "Waiting for the server to come up…"
   local attempt
   for ((attempt = 1; attempt <= 90; attempt++)); do
@@ -564,18 +794,16 @@ start_stack() {
   done
   (( attempt <= 90 )) || die "Pxcord did not start on :${PXCORD_PORT}. Check:  pxcord logs pxcord"
   ok "Pxcord is responding on :${PXCORD_PORT}"
-
-  if [ "$PXCORD_MODE" = tls ] && [ "${EXTERNAL_PROXY:-0}" = "0" ]; then
-    info "Waiting for the HTTPS certificate for $PXCORD_DOMAIN…"
-    for ((attempt = 1; attempt <= 30; attempt++)); do
-      curl -fsS -o /dev/null --max-time 5 "https://$PXCORD_DOMAIN/" 2>/dev/null && { ok "HTTPS is live"; return 0; }
-      sleep 4
-    done
-    warn "HTTPS isn't ready yet. Check DNS, ports 80/443, then:  pxcord logs caddy"
-  fi
 }
 
 summary() {
+  if [ "$PXCORD_ROLE" = edge ]; then
+    info "LiveKit edge: wss://$LIVEKIT_DOMAIN (verify public HTTPS and WebRTC before use)"
+    info "Webhook destination: $PXCORD_PRIMARY_URL"
+    info "Credentials stay in $DEPLOY/.env. See docs/NODE_ARCHITECTURE.md for manual pairing."
+    warn "No automatic pairing. Switching the primary affects ALL calls, video and screen sharing."
+    return
+  fi
   local url
   if [ "$PXCORD_MODE" = tls ]; then url="https://${PXCORD_DOMAIN}"; else url="http://${PUBLIC_IP}:${PXCORD_PORT}"; fi
   printf '\n%s' "$C_G"
@@ -591,14 +819,34 @@ summary() {
   fi
   printf '    Desktop app: enter %s as the server URL on the login screen\n' "$url"
   [ "$PXCORD_MODE" = http ] && warn "HTTP mode: voice/screen-share only work from http://localhost. Re-run with PXCORD_MODE=tls for real use."
-  printf '\n    Manage:  pxcord status | logs | update | backup | restart | uninstall\n\n'
+  printf '\n    Manage:  pxcord status | logs | update [both|web|server|all] | backup | restart | uninstall\n\n'
 }
 
 main() {
   printf '%s%s  Pxcord ez-mode installer  %s(branch: %s)\n' "$C_BOLD" "$C_C" "$C_0" "$PXCORD_BRANCH"
+  if [ "${1:-}" = --plan ]; then
+    if [ -n "$PXCORD_ROLE" ]; then describe_role "$PXCORD_ROLE"
+    else
+      local role
+      for role in standalone primary replica edge hybrid; do describe_role "$role"; done
+    fi
+    return
+  fi
+  [ "$#" = 0 ] || die "Usage: bash install.sh [--plan]"
+  DEPLOY="$PXCORD_DIR/deploy"
+  select_role
+  case "$PXCORD_UPDATE" in
+    web|server|both)
+      [ -f "$PXCORD_DIR/deploy/.env" ] || die "Run the full installer first."
+      fetch_code
+      update_component
+      return ;;
+    all) ;;
+    *) die "Use pxcord update [both|web|server|all]" ;;
+  esac
   preflight
   install_base
-  ensure_swap
+  if [ "$PXCORD_ROLE" != edge ]; then ensure_swap; fi
   install_docker
   fetch_code
   configure

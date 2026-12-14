@@ -10,6 +10,15 @@ services:
       - ./livekit.yaml:/etc/livekit.yaml:ro
     restart: unless-stopped
 
+  web:
+    image: ${PXCORD_WEB_IMAGE:-ghcr.io/imsoheilpx/pxcord-web:main}
+    build:
+      context: ../apps/ui
+    network_mode: none
+    volumes:
+      - pxcord-web:/srv/web
+    restart: "no"
+
   pxcord:
     image: ${PXCORD_IMAGE:-ghcr.io/imsoheilpx/pxcord:main}
     build:
@@ -18,6 +27,7 @@ services:
     network_mode: host
     environment:
       PXCORD_BIND: "0.0.0.0:${PXCORD_PORT:-8080}"
+      PXCORD_WEB_DIR: /srv/web/current
       DATABASE_URL: sqlite:///data/pxcord.db?mode=rwc
       PXCORD_UPLOAD_DIR: /data/uploads
       PXCORD_JWT_SECRET: ${PXCORD_JWT_SECRET:?set a long random secret}
@@ -39,7 +49,12 @@ services:
       PXCORD_PRIMARY_GUILD: ${PXCORD_PRIMARY_GUILD:-}
     volumes:
       - pxcord-data:/data
-    depends_on: [livekit]
+      - pxcord-web:/srv/web:ro
+    depends_on:
+      livekit:
+        condition: service_started
+      web:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   caddy:
@@ -59,5 +74,6 @@ services:
 
 volumes:
   pxcord-data:
+  pxcord-web:
   caddy-data:
   caddy-config:

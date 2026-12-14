@@ -51,13 +51,13 @@ The full feature list is in the main [README](README.md#key-features).
 **You need:** a Linux VPS (Ubuntu 22.04+/Debian 12 recommended, x86_64 or arm64) with **1 vCPU, 2 GB RAM and 10 GB disk**, plus root access.
 You don't need a domain: the installer can give you a free HTTPS domain automatically.
 
-SSH into the server and run:
+For the [stable installation](README.md#install-the-stable-release), use `main`. For a preview, connect over SSH and set `PXCORD_BRANCH=dev` explicitly. The installer defaults to `main` even when downloaded from a different branch.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ImSoheilPx/Pxcord/dev/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/ImSoheilPx/Pxcord/dev/install.sh | sudo PXCORD_BRANCH=dev bash
 ```
 
-That's it. The installer will:
+Choose **Standalone Server** for the steps below. See [deployment roles](README.md#deployment-roles) for the other choices. To inspect the roles implemented by a particular branch, run `bash install.sh --plan` from that checkout.
 
 1. Check your OS, RAM and disk, and add a swap file on small VPSes so the build doesn't run out of memory.
 2. Install **git, curl, openssl and Docker + Compose**. If `get.docker.com` is unreachable, it uses your distro's packages instead.
@@ -72,7 +72,7 @@ That's it. The installer will:
 6. Open the firewall ports (ufw or firewalld), then build and start **Pxcord + LiveKit + Caddy**. Caddy gets a Let's Encrypt certificate automatically.
 7. Print your URL and owner login, and install a `pxcord` management command.
 
-The installer pulls the prebuilt multi-arch server image from GitHub Container Registry (`ghcr.io/imsoheilpx/pxcord:dev`), so installation and updates take **seconds**. If the prebuilt image isn't reachable (or you pass `PXCORD_BUILD_LOCAL=1`), it automatically falls back to building from source (~5–15 minutes).
+The installer pulls separate multi-arch images for the server and web client. If a branch image is unavailable, the installer builds only that component from source. Use `PXCORD_BUILD_LOCAL=1` to force a local build of the selected components.
 
 ### Using your own domain
 
@@ -87,7 +87,7 @@ If you use Cloudflare, set both records to **DNS only** (grey cloud). Then pick 
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ImSoheilPx/Pxcord/dev/install.sh \
-  | sudo PXCORD_DOMAIN=chat.example.com LIVEKIT_DOMAIN=lk.chat.example.com bash
+  | sudo PXCORD_BRANCH=dev PXCORD_DOMAIN=chat.example.com LIVEKIT_DOMAIN=lk.chat.example.com bash
 ```
 
 ### Ports
@@ -108,27 +108,31 @@ Every question can be answered in advance with an environment variable. This is 
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ImSoheilPx/Pxcord/dev/install.sh \
-  | sudo PXCORD_ADMIN_USER=matin PXCORD_YES=1 bash
+  | sudo PXCORD_BRANCH=dev PXCORD_ADMIN_USER=matin PXCORD_YES=1 bash
 ```
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PXCORD_BRANCH` | `dev` | Branch to deploy (for example `main`, or a feature branch) |
+| `PXCORD_BRANCH` | `main` | Set to `dev` for preview builds |
+| `PXCORD_ROLE` | `standalone` | `standalone`, `primary` or `edge`. The `replica` and `hybrid` previews exit before installation. |
+| `PXCORD_PRIMARY_URL` | required for edge | HTTPS origin receiving LiveKit webhooks, e.g. `https://chat.example.com` |
+| `PXCORD_NODE_NAME`, `PXCORD_NODE_REGION`, `PXCORD_NODE_COUNTRY` | empty | Fresh full server labels, e.g. `Germany`, `Frankfurt`, `DE` |
 | `PXCORD_DIR` | `/opt/pxcord` | Install directory |
 | `PXCORD_MODE` | `tls` | `tls` (HTTPS via Caddy) or `http` (direct IP and port, testing only) |
 | `PXCORD_PORT` | `8080` | HTTP/WebSocket port on the host, saved in `deploy/.env` |
 | `PXCORD_DOMAIN` | *(empty → `<ip>.sslip.io`)* | Domain for the web app |
-| `LIVEKIT_DOMAIN` | `lk.<PXCORD_DOMAIN>` | Domain for voice |
+| `LIVEKIT_DOMAIN` | `lk.<PXCORD_DOMAIN>` | Domain for voice. Supply a separate DNS name explicitly on an edge. |
 | `PXCORD_ADMIN_USER` | `admin` | Owner account created on first boot |
 | `PXCORD_ADMIN_PASS` | *(random)* | Owner password (8+ characters) |
 | `PXCORD_IMAGE` | `ghcr.io/imsoheilpx/pxcord:<branch>` | Prebuilt server Docker image to pull |
+| `PXCORD_WEB_IMAGE` | `ghcr.io/imsoheilpx/pxcord-web:<branch>` | Prebuilt web client image to pull |
 | `PXCORD_BUILD_LOCAL` | `0` | Set to `1` to build from source instead of pulling |
 | `DOCKER_MIRROR` | *(none)* | Docker Hub mirror, for example `https://docker.arvancloud.ir` |
 | `PXCORD_SKIP_SWAP` | `0` | Set to `1` to skip creating a swap file |
 | `PXCORD_YES` | `0` | Set to `1` to never ask and always use defaults |
 
 > [!NOTE]
-> Re-running the installer on a server that already has Pxcord **updates** it: it pulls the latest commit and rebuilds.
+> Run `sudo pxcord backup` and then `sudo pxcord update` once when migrating from the combined image. This mounts the web volume and installs the component update commands.
 > Your `deploy/.env`, database and uploads are kept.
 
 If the default port is occupied, run `sudo PXCORD_PORT=8090 pxcord update` on an existing installer-managed server. Future updates reuse the saved port. If you run your own reverse proxy, point its Pxcord upstream at `127.0.0.1:8090`.
@@ -137,12 +141,16 @@ If the default port is occupied, run `sudo PXCORD_PORT=8090 pxcord update` on an
 
 ## Managing your test server
 
-The installer adds a `pxcord` command:
+The installer adds a `pxcord` command. Run these commands as root or prefix them with `sudo`.
 
 ```sh
 pxcord status        # container status
+pxcord node          # saved role and endpoints
 pxcord logs          # follow all logs   (pxcord logs pxcord | livekit | caddy)
-pxcord update        # pull the latest dev commit and rebuild
+pxcord update        # refresh the full stack on the current branch (same as update all)
+pxcord update both   # update the server and web client together, leaving LiveKit and Caddy running
+pxcord update web    # replace the web client without restarting the server
+pxcord update server # update just the Rust server
 pxcord backup        # archive the database + uploads to /opt/pxcord/backup-*.tar.gz
 pxcord restart       # apply edits to /opt/pxcord/deploy/.env
 pxcord info          # show the URL and owner login again
@@ -153,7 +161,7 @@ pxcord uninstall     # remove everything (asks first)
 **Mobile and web:** just open the URL in a browser.
 
 > [!TIP]
-> **Cutting a release (maintainers):** pushing any `v*` tag (e.g. `git tag v0.2.0-dev.1 && git push origin v0.2.0-dev.1`) automatically builds and publishes the multi-arch Docker image to GHCR and all Desktop installers to GitHub Releases. Tags containing `-` are marked as prereleases.
+> **Independent releases** — use `client-vX.Y.Z` for the desktop installers and web image, or `server-vX.Y.Z` for the Rust server image. See [the release guide](CONTRIBUTING.md#independent-releases).
 
 ---
 
@@ -166,11 +174,11 @@ If Docker Hub or `get.docker.com` is blocked or rate-limited where your server i
 
   ```sh
   curl -fsSL https://raw.githubusercontent.com/ImSoheilPx/Pxcord/dev/install.sh \
-    | sudo DOCKER_MIRROR=https://docker.arvancloud.ir bash
+    | sudo PXCORD_BRANCH=dev DOCKER_MIRROR=https://docker.arvancloud.ir bash
   ```
 
 - If UDP is throttled, voice falls back to TCP port 7881. For very restrictive networks, enable LiveKit's TURN/TLS server. See the comments in [`deploy/livekit.yaml`](deploy/livekit.yaml).
-- For blackout resilience, run a second node in another country and add both in the client's **Node Manager**.
+- A second full installation gives you a separate community with its own data. A dedicated media edge still needs a reachable Pxcord server. See the [regional outage design and test plan](docs/NODE_ARCHITECTURE.md) before deploying a second host. On an edge use `pxcord update all` and `pxcord logs livekit`. There is no owner account or database to back up.
 
 ---
 
@@ -183,6 +191,7 @@ git clone -b dev https://github.com/ImSoheilPx/Pxcord.git
 cd Pxcord/deploy
 cp .env.example .env      # set PXCORD_JWT_SECRET and LIVEKIT_API_SECRET
 # also put the same LiveKit key/secret into deploy/livekit.yaml
+printf '\nPXCORD_IMAGE=ghcr.io/imsoheilpx/pxcord:dev\nPXCORD_WEB_IMAGE=ghcr.io/imsoheilpx/pxcord-web:dev\n' >> .env
 docker compose up -d --build                  # http://localhost:8080
 docker compose --profile tls up -d --build    # with HTTPS (set PXCORD_DOMAIN / LIVEKIT_DOMAIN)
 ```
@@ -200,6 +209,16 @@ LIVEKIT_API_SECRET=secret cargo run -p pxcord-server  # terminal 2 → http://lo
 cd apps/ui && npm run dev                              # optional: hot-reload UI on :5173
 ```
 
+The UI ships a prebuilt Sonora WebAssembly module. To regenerate it after changing the Rust wrapper or its dependencies, run these commands from the repository root.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release --target wasm32-unknown-unknown --target-dir target/sonora-wasm --manifest-path apps/ui/sonora-wasm/Cargo.toml
+node -e "require('node:fs').copyFileSync('target/sonora-wasm/wasm32-unknown-unknown/release/pxcord_sonora.wasm', 'apps/ui/sonora-wasm/sonora.wasm')"
+```
+
+Update the [Sonora license notices](apps/ui/public/sonora-licenses.txt) when changing its bundled dependencies.
+
 ### Desktop app
 
 ```sh
@@ -213,8 +232,11 @@ On Windows you also need the Visual Studio **C++ Build Tools** (MSVC linker).
 ### Tests
 
 ```sh
-cargo test -p pxcord-crypto -p pxcord-server -p pxcord-remote -p pxcord-desktop
-cargo clippy -p pxcord-crypto -p pxcord-server -p pxcord-remote -p pxcord-desktop --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace
+cargo clippy --locked --manifest-path apps/desktop/Cargo.toml -p pxcord-remote --all-targets -- -D warnings
+cargo build --locked -p pxcord-server
 cd apps/ui && npm run build && npm run test:voice && npm run test:protocol
 ```
 
